@@ -69,7 +69,8 @@ taylored_personal_assistant/
 │   ├── frontend.md             # React chat UI + browser voice (M10, M29)
 │   ├── voice.md                # Voice pipeline: contract, the wake gate, field numbers (M29)
 │   ├── satellite.md            # The device: pins, flashing, task model, troubleshooting (D1)
-│   └── soak.md                 # Runbook + metric dictionary for a multi-day capture (D1)
+│   ├── soak.md                 # Runbook + metric dictionary for a multi-day capture (D1)
+│   └── manual-tests.md         # Per-PR manual run: what to say, what to check (D1)
 ├── firmware/  # Satellite appliance — ESP-IDF 5.4, C
 │   ├── env.sh         # Sources the toolchain into the CURRENT shell
 │   ├── README.md      # Pin map and bring-up results
@@ -1390,6 +1391,7 @@ and the device behave identically and can be retuned without a reflash.
 | Pin map, bring-up, task model, troubleshooting catalogue | [`docs/satellite.md`](docs/satellite.md) |
 | Wire protocol and the wake-word gate | [`docs/voice.md`](docs/voice.md) |
 | Measurement tooling | [`docs/soak.md`](docs/soak.md) |
+| Per-PR manual test script | [`docs/manual-tests.md`](docs/manual-tests.md) |
 
 ```bash
 source firmware/env.sh                     # ESP-IDF into THIS shell (must be sourced)

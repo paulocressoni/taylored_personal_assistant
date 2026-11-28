@@ -604,7 +604,9 @@ The resources and commands this firmware uses:
 ## 7. Bring-up checklist for a new unit
 
 The order matters: each step proves one thing, so a failure has exactly one candidate cause. This
-is the sequence used here, and every step is reversible.
+is the sequence used here, and every step is reversible. Once a unit is up, the per-PR regression
+run — what to say, what to look at, and what correct looks like — is
+[`manual-tests.md`](manual-tests.md).
 
 1. **Toolchain** — `esp-idf` prints the right `idf.py`, compiler, Python and IDF version (§3).
 2. **Build** — `idf.py build` completes; the binary is under 1 MB with 12% of the app partition
