@@ -498,6 +498,17 @@ and do not belong in this delivery:
 | **V1 — voice interaction** | fuzzy cancel phrases, a 500 vs 800 ms endpointer A/B, TTS chunk tuning (the first chunk is cut at 12 characters), a first-audio budget | each needs a labelled soak of its own; four `cancel phrase heard` events cannot validate a matcher. |
 | **L1 — language** | per-turn language detection first, then the sticky-first-turn fix; `de`/`pt-BR` wake models later | three of the soak's user complaints end here, but nothing else depends on it. |
 
+**STATUS — 2026-11-29, implemented; verification pending.** O1a is in the tree: the server emits
+`voice session closed (code=…, session=…)` and a cumulative `voice session stats` line every 5 minutes and at
+close; the satellite emits an unconditional once-a-minute status line plus an extended session-end line with
+`code`, `link`, RSSI, queue depth and send timings; nginx logs one timed `rt=` line per `/ws` request through a
+read-only mount in the soak overlay. The report consumes all of it, uses one loss predicate for
+`losses (predicate)`/`uplink queue at loss`/acceptance (`(none)` and `close frame code=1006` count), and
+excludes the deliberate `make soak-forced-close` window. F1 raises the audio budget to 1000 ms, keeps text at
+1 s, bounds `network_timeout_ms` at 2 s, enables TCP keepalive and separate TX/RX locks, and sets
+`CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520`. Tests and the firmware build pass; the 2–4 h instrumentation smoke
+and the 24 h soak are still to run, so **the loss rate is the open number**, not the implementation.
+
 **NOTES:** this deliberately spends CPU on the host for every idle second. Measure it — if the wake gate is
 expensive, the *later* milestone is to move it to the XIAO (WakeNet10 now has released `wn10_de_halloesp` /
 `wn10_pt_olaesp` models, and microWakeWord lives under the Open Home Foundation), keeping this server-side

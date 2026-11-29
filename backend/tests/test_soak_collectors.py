@@ -587,3 +587,22 @@ def _sourced_env(
             **env,
         },
     )
+
+
+def test_meta_forced_close_records_the_timestamp(tmp_path: Path) -> None:
+    soak = tmp_path / "soak"
+    soak.mkdir()
+    run = _run_dir(soak)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "META").write_text("capture_started_utc=2026-01-01T00:00:00Z\n")
+
+    result = _run(
+        ["meta", "forced-close", "2026-01-01T12:00:00Z"],
+        {"SOAK_SATELLITE": "0"},
+        soak,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "forced_close_utc=2026-01-01T12:00:00Z" in (run / "META").read_text(
+        encoding="utf-8"
+    )

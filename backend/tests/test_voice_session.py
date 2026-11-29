@@ -970,3 +970,90 @@ async def test_a_detector_failure_sends_one_error_frame_and_raises() -> None:
     errors = [frame for frame in recorder.control if frame["type"] == "error"]
     assert [frame["detail"] for frame in errors] == ["wake word unavailable"]
     assert graph.initial == []
+
+
+async def test_the_stats_line_counts_a_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session, recorder = _session(_graph())
+
+    with caplog.at_level(logging.INFO, logger="app.voice.session"):
+        await _drive(session, UTTERANCE_PCM, until=recorder.until("audio_end", 1))
+
+    stats = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "app.voice.session" and "voice session stats:" in r.getMessage()
+    ]
+    assert stats
+    line = stats[-1]
+    assert "session=voice-1" in line
+    assert "rx_audio_frames=1" in line
+    assert "turns=1" in line
+    assert "tx_audio_frames=" in line
+    assert "tx_control_frames=" in line
+    assert "tx_audio_failed=0" in line
+
+
+async def test_the_periodic_stats_line_is_cumulative_and_stops(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.voice.session.STATS_INTERVAL_S", 0.01)
+    session, _recorder = _session(FakeGraph())
+
+    async def stream() -> AsyncIterator[bytes | dict[str, Any]]:
+        yield ONE_WINDOW
+        await asyncio.sleep(0.05)
+        yield {"type": "stop"}
+
+    with caplog.at_level(logging.INFO, logger="app.voice.session"):
+        await asyncio.wait_for(session.run(stream()), timeout=2)
+        while_count = len(
+            [r for r in caplog.records if "voice session stats:" in r.getMessage()]
+        )
+        await asyncio.sleep(0.05)
+        after = len(
+            [r for r in caplog.records if "voice session stats:" in r.getMessage()]
+        )
+
+    assert while_count >= 2
+    assert after == while_count
+
+
+def test_active_gaps_ignore_completed_turns_and_record_a_two_second_stall() -> None:
+    session, _recorder = _session(FakeGraph())
+    session._turn = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+
+    session._note_audio_arrival(b"", 1.0)
+    session._note_audio_arrival(b"", 1.02)
+    session._note_audio_arrival(b"", 3.02)
+
+    assert session._stats.gaps_gt_1s == 1
+    assert session._stats.max_gap_s == pytest.approx(2.0)
+
+    session._turn = SimpleNamespace(done=lambda: True)  # type: ignore[assignment]
+    session._note_audio_arrival(b"", 8.02)
+
+    assert session._stats.gaps_gt_1s == 1
+    assert session._stats.max_gap_s == pytest.approx(2.0)
+
+
+async def test_a_failed_audio_send_is_counted() -> None:
+    async def broken_send(frame: bytes | dict[str, Any]) -> None:
+        raise RuntimeError("transport is gone")
+
+    session = VoiceSession(
+        graph=FakeGraph(),
+        transcriber=FakeTranscriber(transcript("hello")),
+        synthesizer=FakeSynthesizer(b"\x01\x00"),
+        vad=ScriptedVad(0.9),
+        send=broken_send,
+        session_id="voice-1",
+    )
+
+    with pytest.raises(RuntimeError, match="transport is gone"):
+        await session._send(b"\x00\x00")
+
+    assert session._stats.tx_audio_failed == 1
+    assert session._stats.tx_audio_frames == 0

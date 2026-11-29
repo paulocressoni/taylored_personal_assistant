@@ -64,7 +64,51 @@ DEFAULT_DIR = Path.home() / "wake-soak"
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _UPTIME = re.compile(r"[IWE] \((\d+)\)")
 _ISO = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z")
-_SESSION_END = re.compile(r"session ended after (\d+) s \(([^)]*)\)")
+_SESSION_END = re.compile(
+    r"session ended after (\d+) s \((?P<how>[^)]*)\)"
+    r"(?: code=(?P<code>\w+))?"
+    r"(?: link=(?P<link>\d+))?"
+    r"(?: rssi=(?P<rssi>-?\d+|n/a))?"
+    r"(?: queue=(?P<queue>\d+/\d+|n/a))?"
+    r"(?: tx_audio=(?P<tx_audio>\d+))?"
+    r"(?: tx_text=(?P<tx_text>\d+))?"
+    r"(?: tx_audio_failed=(?P<tx_failed>\d+))?"
+    r"(?: rx_audio=(?P<rx_audio>\d+))?"
+    r"(?: rx_text=(?P<rx_text>\d+))?"
+    r"(?: tx_max_ms=(?P<tx_max>\d+))?"
+    r"(?: tx_slow=(?P<tx_slow>\d+))?"
+)
+# The device's once-a-minute status line. Only emitted while a link is up, so
+# every capture that had a session at all carries at least one.
+_DEVICE_STATS = re.compile(
+    r"session stats link=(?P<link>\d+) rssi=(?P<rssi>-?\d+|n/a) "
+    r"queue=(?P<queue>\d+/\d+|n/a) tx_audio=(?P<tx_audio>\d+) "
+    r"tx_text=(?P<tx_text>\d+) tx_audio_failed=(?P<tx_failed>\d+) "
+    r"rx_audio=(?P<rx_audio>\d+) rx_text=(?P<rx_text>\d+) "
+    r"tx_max_ms=(?P<tx_max>\d+) tx_slow=(?P<tx_slow>\d+) "
+    r"overflow=(?P<overflow>\d+) shortfalls=(?P<shortfalls>\d+)"
+)
+# The server's cumulative session line, emitted every STATS_INTERVAL_S and once
+# at close. The report takes the last line per session.
+_SERVER_STATS = re.compile(
+    r"voice session stats: device=(?P<device>\S+) session=(?P<session>\S+) "
+    r"rx_audio_frames=(?P<rx_frames>\d+) rx_audio_s=(?P<rx_s>[\d.]+) "
+    r"tx_audio_frames=(?P<tx_frames>\d+) tx_audio_s=(?P<tx_s>[\d.]+) "
+    r"tx_control_frames=(?P<tx_control>\d+) turns=(?P<turns>\d+) "
+    r"detections=(?P<detections>\d+) rejected=(?P<rejected>\d+) "
+    r"keepalives=(?P<keepalives>\d+) max_gap_s=(?P<max_gap>\S+) "
+    r"gaps_gt_1s=(?P<gaps_gt_1s>\d+) tx_max_send_ms=(?P<tx_max_send>[\d.]+) "
+    r"tx_slow_sends=(?P<tx_slow>\d+) tx_audio_failed=(?P<tx_failed>\d+) "
+    r"duration_s=(?P<duration>[\d.]+)"
+)
+# Anchored at the end because the reason itself may contain parentheses
+# (`failed (ValueError)`); the code/session pair is always last.
+_CLOSE = re.compile(
+    r"voice session closed: (?P<reason>.*) "
+    r"\(code=(?P<code>[^,)]+), session=(?P<session>[^)]+)\)"
+)
+# `$uri`, not `$request`: the satellite's ?api_key= is deliberately absent.
+_NGINX_WS = re.compile(r'"GET /ws/voice[^"]*" (?P<status>\d+) rt=(?P<rt>[\d.]+)')
 _SCORE = re.compile(r"wake word detected \(score=([\d.]+)")
 _LEAD = re.compile(r"voice turn accepted \(wake_lead=(-?[\d.]+)s\)")
 _REJECT = re.compile(r"ignored: no wake word \(speech=([\d.]+)s, since_arm=([^)\"]+)\)")
@@ -353,75 +397,272 @@ class Section:
         return "\n".join(out)
 
 
+FORCED_CLOSE_WINDOW_S = 120.0
+_TRANSPORT_LOSS_HOWS = frozenset(
+    {"none", "tcp transport", "pong timeout", "handshake", "unknown"}
+)
+_CLEAN_CLOSE_CODES = frozenset({"1000", "1001", "1012"})
+
+
+def _is_session_loss(how: str, code: str | None) -> bool:
+    """Return whether a device session end matches the loss predicate.
+
+    Args:
+        how: The `(how)` token of the session-end line.
+        code: The RFC 6455 code the line carried, if any.
+
+    Returns:
+        True for a transport failure, a missing close frame, or a close whose
+        code is not a clean 1000/1001/1012.
+    """
+    if how in _TRANSPORT_LOSS_HOWS or how == "disconnected":
+        return True
+    if how in {"close frame", "server close"}:
+        return code is None or code not in _CLEAN_CLOSE_CODES
+    return False
+
+
+def _in_forced_window(when: datetime, forced_close_at: datetime | None) -> bool:
+    """Return whether a device event falls in the deliberate-close window.
+
+    Args:
+        when: Event time on the device clock.
+        forced_close_at: Recorded restart time, or None.
+
+    Returns:
+        True inside `[forced_close_at, +120 s]`.
+    """
+    if forced_close_at is None:
+        return False
+    return (
+        forced_close_at
+        <= when
+        <= forced_close_at + timedelta(seconds=FORCED_CLOSE_WINDOW_S)
+    )
+
+
+def _int_or_none(value: str | None) -> int | None:
+    """Parse an integer field, treating `n/a` as absent."""
+    if value is None or value == "n/a":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _queue_used(value: str | None) -> int | None:
+    """Parse the used part of a `used/capacity` queue field."""
+    if value is None or value == "n/a":
+        return None
+    used, _, _capacity = value.partition("/")
+    return _int_or_none(used)
+
+
+def _device_session(match: re.Match[str]) -> dict[str, Any]:
+    """Flatten one session-end match into a dict."""
+    return {
+        "duration": int(match.group(1)),
+        "how": match.group("how"),
+        "code": match.group("code"),
+        "link": _int_or_none(match.group("link")),
+        "rssi": _int_or_none(match.group("rssi")),
+        "queue": _queue_used(match.group("queue")),
+        "tx_max": _int_or_none(match.group("tx_max")),
+        "tx_slow": _int_or_none(match.group("tx_slow")),
+        "tx_failed": _int_or_none(match.group("tx_failed")),
+    }
+
+
+def _device_sample(match: re.Match[str]) -> dict[str, Any]:
+    """Flatten one periodic device-status match into a dict."""
+    return {
+        "link": _int_or_none(match.group("link")),
+        "rssi": _int_or_none(match.group("rssi")),
+        "queue": _queue_used(match.group("queue")),
+        "tx_max": _int_or_none(match.group("tx_max")),
+        "tx_slow": _int_or_none(match.group("tx_slow")),
+        "tx_failed": _int_or_none(match.group("tx_failed")),
+    }
+
+
+def _server_sample(match: re.Match[str]) -> dict[str, Any]:
+    """Flatten one server stats match into a dict."""
+    return {
+        "rx_frames": int(match.group("rx_frames")),
+        "max_gap": (
+            None if match.group("max_gap") == "n/a" else float(match.group("max_gap"))
+        ),
+        "gaps_gt_1s": int(match.group("gaps_gt_1s")),
+        "tx_max_send": float(match.group("tx_max_send")),
+        "tx_slow": int(match.group("tx_slow")),
+        "tx_failed": int(match.group("tx_failed")),
+    }
+
+
+def _only(values: Sequence[int | float | None]) -> list[int | float]:
+    """Drop absent values from a sample list."""
+    return [value for value in values if value is not None]
+
+
 def build_sessions(
     satellite: list[str] | None,
     backend: list[str],
+    frontend: list[str] | None,
     boot: datetime,
     until: datetime,
+    forced_close_at: datetime | None,
 ) -> tuple[Section, dict[str, Any]]:
-    """Session lifetime, reconnect rate and the signature of each loss.
+    """Session lifetime, the loss predicate and the new diagnostics.
+
+    Units are deliberate: `loss signature` counts raw `transport_poll_write`
+    lines, while `losses (predicate)` counts device session ends. The latter is
+    what the acceptance uses; the former catches a device that died before it
+    could write its session-end line.
 
     Args:
         satellite: The serial log's lines, or None when the capture had no device.
         backend: The container log's lines.
+        frontend: The nginx access log's lines, or None when it is missing.
         boot: Start of the reporting window.
         until: Exclusive end of the reporting window.
+        forced_close_at: Recorded deliberate-close time, excluded from losses.
 
     Returns:
         The rendered section and the numbers behind it.
     """
     section = Section("Sessions")
     durations: list[int] = []
+    device_sessions: list[dict[str, Any]] = []
+    device_samples: list[dict[str, Any]] = []
     poll_write = failed_frames = close_frames = 0
     losses: list[datetime] = []
+    forced_sessions = forced_raw = 0
+
     for line in satellite or []:
-        match = _UPTIME.search(line)
-        if match is None:
+        uptime = _UPTIME.search(line)
+        if uptime is None:
             continue
-        when = boot + timedelta(milliseconds=int(match.group(1)))
+        when = boot + timedelta(milliseconds=int(uptime.group(1)))
         if when >= until:
             continue
+        forced = _in_forced_window(when, forced_close_at)
         if "transport_poll_write" in line:
-            poll_write += 1
+            if forced:
+                forced_raw += 1
+            else:
+                poll_write += 1
         if "failed=1" in line:
             failed_frames += 1
         if "close frame" in line:
             close_frames += 1
+        sample = _DEVICE_STATS.search(line)
+        if sample is not None and not forced:
+            device_samples.append(_device_sample(sample))
         end = _SESSION_END.search(line)
-        if end is not None:
-            durations.append(int(end.group(1)))
+        if end is None:
+            continue
+        parsed = _device_session(end)
+        durations.append(parsed["duration"])
+        if forced:
+            forced_sessions += 1
+            continue
+        device_sessions.append(parsed)
+        if _is_session_loss(parsed["how"], parsed["code"]):
             losses.append(when)
+
+    backend_closes: list[dict[str, Any]] = []
+    server_samples: dict[str, dict[str, Any]] = {}
+    for line in backend:
+        if not _in_window(line, until, boot):
+            continue
+        close = _CLOSE.search(line)
+        if close is not None:
+            backend_closes.append(
+                {"code": close.group("code"), "session": close.group("session")}
+            )
+        stats = _SERVER_STATS.search(line)
+        if stats is not None:
+            # The last cumulative line per session wins.
+            server_samples[stats.group("session")] = _server_sample(stats)
 
     opens = sum(
         1
         for line in backend
         if '"voice session open' in line and _in_window(line, until, boot)
     )
-    closes = sum(
-        1
-        for line in backend
-        if '"voice session closed' in line and _in_window(line, until, boot)
-    )
+    closes = len(backend_closes)
 
     if satellite is None:
         section.absent("device sessions ended", NO_SATELLITE)
     else:
         section.add("device sessions ended", len(durations) or None)
     section.add("server sessions opened", opens or None, "same window")
-    section.add("server sessions closed", closes or None, "same window")
+    section.add("server sessions closed (deduplicated)", closes or None, "same window")
+
+    codes = Counter(
+        session["code"]
+        for session in device_sessions
+        if session["code"] not in (None, "none")
+    )
+    if not codes:
+        codes = Counter(
+            close["code"]
+            for close in backend_closes
+            if close["code"] not in (None, "none")
+        )
+    section.add(
+        "close codes",
+        ", ".join(f"{code} ×{count}" for code, count in codes.most_common()) or None,
+    )
+
     if satellite is None:
-        for label in ("loss signature", "mean", "p50", "p90", "max"):
+        for label in (
+            "loss signature",
+            "losses (predicate)",
+            "losses/hour (predicate)",
+            "forced close (excluded)",
+            "uplink queue at loss p50",
+            "uplink queue at loss max",
+            "device RSSI p50",
+            "device tx max ms p50",
+            "device tx max ms max",
+            "device slow sends (>100 ms, total)",
+            "device audio sends failed (total)",
+            "no close frame received",
+            "uplink frames failed",
+            "mean",
+            "p50",
+            "p90",
+            "max",
+        ):
             section.absent(label, NO_SATELLITE)
-        section.absent("no close frame received", NO_SATELLITE, "device losses")
-        section.absent("uplink frames failed", NO_SATELLITE, "device losses")
     else:
+        window_h = max((until - boot).total_seconds() / 3600.0, 0.001)
         section.add(
             "loss signature",
             f"{poll_write} transport_poll_write",
-            f"{len(durations)} losses",
+            f"{len(device_sessions)} sessions",
         )
-        section.add("no close frame received", close_frames, "device losses")
-        section.add("uplink frames failed", failed_frames, "device losses")
+        section.add(
+            "losses (predicate)",
+            len(losses) or None,
+            f"{len(device_sessions)} sessions",
+        )
+        section.add(
+            "losses/hour (predicate)",
+            f"{len(losses) / window_h:.1f}/h",
+            f"{window_h:.1f} h",
+        )
+        forced_total = forced_sessions + forced_raw
+        section.add(
+            "forced close (excluded)",
+            f"{forced_sessions} sessions, {forced_raw} raw lines"
+            if forced_total
+            else None,
+        )
+        section.add("no close frame received", close_frames, "device sessions")
+        section.add("uplink frames failed", failed_frames, "device sessions")
         section.add(
             "mean",
             f"{statistics.mean(durations):.0f} s" if durations else None,
@@ -432,6 +673,149 @@ def build_sessions(
         section.add(
             "max", f"{max(durations)} s" if durations else None, f"n={len(durations)}"
         )
+
+        rssi_values = _only(
+            [sample["rssi"] for sample in device_samples]
+            + [session["rssi"] for session in device_sessions]
+        )
+        section.add(
+            "device RSSI p50",
+            f"{percentile([float(v) for v in rssi_values], 0.5):.0f} dBm"
+            if rssi_values
+            else None,
+            f"n={len(rssi_values)}",
+        )
+
+        loss_queues = [
+            session["queue"]
+            for session in device_sessions
+            if session["queue"] is not None
+            and _is_session_loss(session["how"], session["code"])
+        ]
+        section.add(
+            "uplink queue at loss p50",
+            f"{percentile([float(v) for v in loss_queues], 0.5):.0f}/11"
+            if loss_queues
+            else None,
+            f"n={len(loss_queues)}",
+        )
+        section.add(
+            "uplink queue at loss max",
+            f"{max(loss_queues)}/11" if loss_queues else None,
+            f"n={len(loss_queues)}",
+        )
+
+        per_link: dict[int, dict[str, Any]] = {}
+        for sample in device_samples:
+            if sample["link"] is not None:
+                per_link[sample["link"]] = {
+                    **per_link.get(sample["link"], {}),
+                    **sample,
+                }
+        for session in device_sessions:
+            if session["link"] is not None:
+                per_link[session["link"]] = {
+                    **per_link.get(session["link"], {}),
+                    **session,
+                }
+        device_tx_max = _only([entry.get("tx_max") for entry in per_link.values()])
+        device_tx_slow = sum(entry.get("tx_slow") or 0 for entry in per_link.values())
+        device_tx_failed = sum(
+            entry.get("tx_failed") or 0 for entry in per_link.values()
+        )
+        section.add(
+            "device tx max ms p50",
+            f"{percentile([float(v) for v in device_tx_max], 0.5):.0f} ms"
+            if device_tx_max
+            else None,
+            f"n={len(device_tx_max)}",
+        )
+        section.add(
+            "device tx max ms max",
+            f"{max(device_tx_max)} ms" if device_tx_max else None,
+            f"n={len(device_tx_max)}",
+        )
+        section.add("device slow sends (>100 ms, total)", device_tx_slow)
+        section.add("device audio sends failed (total)", device_tx_failed)
+
+        samples = list(server_samples.values())
+        rx_frames = [sample["rx_frames"] for sample in samples]
+        section.add(
+            "server rx audio frames p50",
+            f"{percentile([float(v) for v in rx_frames], 0.5):.0f}"
+            if rx_frames
+            else None,
+            f"n={len(rx_frames)}",
+        )
+        gaps = _only([sample["max_gap"] for sample in samples])
+        section.add(
+            "server max active gap p90",
+            f"{percentile([float(v) for v in gaps], 0.9):.2f} s" if gaps else None,
+            f"n={len(gaps)}",
+        )
+        section.add(
+            "server gaps > 1 s (total)",
+            sum(sample["gaps_gt_1s"] for sample in samples),
+            f"{len(samples)} sessions",
+        )
+        send_max = [sample["tx_max_send"] for sample in samples]
+        section.add(
+            "server tx max ms p50",
+            f"{percentile(send_max, 0.5):.1f} ms" if send_max else None,
+            f"n={len(send_max)}",
+        )
+        section.add(
+            "server tx max ms max",
+            f"{max(send_max):.1f} ms" if send_max else None,
+            f"n={len(send_max)}",
+        )
+        section.add(
+            "server slow sends (>100 ms, total)",
+            sum(sample["tx_slow"] for sample in samples),
+            f"{len(samples)} sessions",
+        )
+        section.add(
+            "server audio sends failed (total)",
+            sum(sample["tx_failed"] for sample in samples),
+            f"{len(samples)} sessions",
+        )
+
+    nginx_sessions: list[float] = []
+    ws_lines: list[str] = []
+    ws_rt_lines: list[str] = []
+    for line in frontend or []:
+        if not _in_window(line, until, boot) or "/ws/voice" not in line:
+            continue
+        ws_lines.append(line)
+        if "rt=" in line:
+            ws_rt_lines.append(line)
+        match = _NGINX_WS.search(line)
+        if match is not None:
+            nginx_sessions.append(float(match.group("rt")))
+    if frontend is None:
+        section.absent("nginx session p50", "no frontend log")
+        section.absent("nginx session p90", "no frontend log")
+    elif nginx_sessions:
+        section.add(
+            "nginx session p50",
+            _fmt_s(percentile(nginx_sessions, 0.5)),
+            f"n={len(nginx_sessions)}",
+        )
+        section.add(
+            "nginx session p90",
+            _fmt_s(percentile(nginx_sessions, 0.9)),
+            f"n={len(nginx_sessions)}",
+        )
+    elif ws_rt_lines:
+        # The new format was present but unreadable: that is a real fault, so
+        # the fail-loud policy gets to see it.
+        section.add("nginx session p50", None, "rt= line unparsed")
+        section.add("nginx session p90", None, "rt= line unparsed")
+    else:
+        reason = "old nginx format" if ws_lines else "0 matching lines"
+        section.absent("nginx session p50", reason)
+        section.absent("nginx session p90", reason)
+
     if durations:
         buckets = Counter(_duration_bucket(value) for value in durations)
         section.add(
@@ -448,17 +832,19 @@ def build_sessions(
                 f"n={len(durations)}",
             )
     if losses:
-        span_h = max((losses[-1] - losses[0]).total_seconds() / 3600.0, 0.001)
-        section.add(
-            "reconnect rate", f"{len(losses) / span_h:.1f}/h", f"{span_h:.1f} h"
-        )
         section.add("busiest hour", _busiest_hour(losses))
+    if satellite is not None:
         section.add("reconciliation", f"{closes} closes vs {len(durations)} ends")
     data = {
         "durations": durations,
         "opens": opens,
         "closes": closes,
         "poll_write": poll_write,
+        "losses": len(losses),
+        "forced_sessions": forced_sessions,
+        "forced_raw": forced_raw,
+        "close_codes": dict(codes),
+        "nginx_sessions": nginx_sessions,
     }
     return section, data
 
@@ -874,11 +1260,15 @@ def _meta_time(directory: Path, key: str) -> datetime | None:
         key: The field name, e.g. `capture_started_utc`.
 
     Returns:
-        The timestamp, or None when META or the key is absent or unparseable.
+        The last timestamp recorded under the key, or None when META or the key
+        is absent. Repeated keys are first-class: `meta forced-close` may be
+        called more than once, and the latest attempt is the one that counts.
+        Malformed values are skipped rather than poisoning the whole file.
     """
     path = directory / "META"
     if not path.exists():
         return None
+    found: datetime | None = None
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         name, _, value = line.partition("=")
         if name.strip() != key or not value.strip():
@@ -886,9 +1276,9 @@ def _meta_time(directory: Path, key: str) -> datetime | None:
         try:
             stamp = datetime.fromisoformat(value.strip())
         except ValueError:
-            return None
-        return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
-    return None
+            continue
+        found = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
+    return found
 
 
 def collect_meta(until: datetime) -> dict[str, Any]:
@@ -960,17 +1350,21 @@ def report(
     until: datetime,
     since: datetime | None = None,
     allow_reboot: bool = False,
+    forced_close_at: datetime | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build the whole report for one directory of logs.
 
     Args:
         directory: Where `satellite-soak.log`, `backend.log` and `frontend.log`
-            live. The serial log is optional; the other two are not.
+            live. The serial log is optional; `frontend.log` is optional too,
+            so a server-only or old capture still reports what it can.
         until: Exclusive end of the window.
         since: Start of the window when there is no serial log to anchor to.
             Ignored when one is present, and required when it is not.
         allow_reboot: Report only the segment after the last boot when the
             capture contains more than one. Without it, a reboot is refused.
+        forced_close_at: Deliberate-close time to exclude from losses. Defaults
+            to `forced_close_utc` in META, so `make soak-forced-close` is enough.
 
     Returns:
         The rendered text and the JSON-serialisable report.
@@ -982,6 +1376,8 @@ def report(
     """
     satellite_path = directory / "satellite-soak.log"
     satellite = _read_lines(satellite_path) if satellite_path.exists() else None
+    frontend_path = directory / "frontend.log"
+    frontend = _read_lines(frontend_path) if frontend_path.exists() else None
     try:
         backend = _read_lines(directory / "backend.log")
     except LogError as exc:
@@ -1024,10 +1420,14 @@ def report(
         anchor_source = "pairs"
 
     meta = collect_meta(until)
+    if forced_close_at is None:
+        forced_close_at = _meta_time(directory, "forced_close_utc")
     threshold = float(
         (meta.get("voice_settings") or {}).get("voice_wake_word_threshold", 0.5)
     )
-    sessions, session_data = build_sessions(satellite, backend, boot, until)
+    sessions, session_data = build_sessions(
+        satellite, backend, frontend, boot, until, forced_close_at
+    )
     gate, gate_data = build_gate(backend, boot, until, threshold)
     sections = [
         sessions,
@@ -1048,6 +1448,9 @@ def report(
             "firmware_version": firmware_version(satellite or []),
             "idf_version": idf_version(satellite or []),
             "percentile_rule": "linear, (n-1) basis",
+            "forced_close_at": (
+                forced_close_at.isoformat() if forced_close_at else None
+            ),
         }
     )
     if anchor_source == "since":
@@ -1202,6 +1605,15 @@ def main() -> int:
         help="compare two captures that ran different firmware",
     )
     parser.add_argument(
+        "--forced-close-at",
+        default=None,
+        help=(
+            "ISO-8601 UTC time of the deliberate disconnect; sessions and raw "
+            "transport lines ending within 120 s are excluded from the loss "
+            "count. Defaults to forced_close_utc in META"
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=None,
@@ -1257,9 +1669,19 @@ def main() -> int:
                 file=sys.stderr,
             )
 
+    forced_close_at = None
+    if args.forced_close_at:
+        forced_close_at = datetime.fromisoformat(args.forced_close_at)
+        if forced_close_at.tzinfo is None:
+            forced_close_at = forced_close_at.replace(tzinfo=UTC)
+
     try:
         text, payload = report(
-            args.dir, until, since=since, allow_reboot=args.allow_reboot
+            args.dir,
+            until,
+            since=since,
+            allow_reboot=args.allow_reboot,
+            forced_close_at=forced_close_at,
         )
     except LogError as exc:
         print(f"soak_report: {exc}", file=sys.stderr)

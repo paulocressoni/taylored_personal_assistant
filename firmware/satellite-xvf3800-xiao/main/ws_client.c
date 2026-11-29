@@ -11,6 +11,7 @@
 
 #include "audio_i2s.h"
 #include "satellite.h"
+#include "wifi.h"
 
 static const char *TAG = "ws";
 
@@ -29,6 +30,20 @@ static size_t s_text_len;
  * session. */
 static int64_t s_connected_ms;
 static bool s_end_reported;
+
+/* Per-link diagnostics. Reset on every connect; `s_link` is the join key
+ * between the periodic status line and the session-end line. The close code
+ * matters because the library reports some transport failures as "none" and a
+ * 1006 arrives as a close frame with no close frame behind it. */
+static uint32_t s_link;
+static int s_close_code = -1;
+static uint32_t s_tx_audio_frames;
+static uint32_t s_tx_text_frames;
+static uint32_t s_tx_audio_failed;
+static uint32_t s_rx_audio_msgs;
+static uint32_t s_rx_text_msgs;
+static uint32_t s_tx_max_ms;
+static uint32_t s_tx_slow;
 
 static const char *error_type_name(esp_websocket_error_type_t type) {
     switch (type) {
@@ -63,7 +78,37 @@ static void report_session_end(const char *how) {
     /* Both sides in milliseconds: esp_timer_get_time() is microseconds, and
      * mixing the two silently yields the uptime instead of the duration. */
     const long long lived_s = (long long)((esp_timer_get_time() / 1000 - s_connected_ms) / 1000);
-    ESP_LOGW(TAG, "session ended after %lld s (%s)", lived_s, how);
+    char rssi[12];
+    char queue[24];
+    char code[12];
+    wifi_rssi_text(rssi, sizeof(rssi));
+    satellite_uplink_text(queue, sizeof(queue));
+    if (s_close_code < 0) {
+        snprintf(code, sizeof(code), "none");
+    } else {
+        snprintf(code, sizeof(code), "%d", s_close_code);
+    }
+    ESP_LOGW(TAG,
+             "session ended after %lld s (%s) code=%s link=%u rssi=%s queue=%s "
+             "tx_audio=%u tx_text=%u tx_audio_failed=%u rx_audio=%u rx_text=%u "
+             "tx_max_ms=%u tx_slow=%u",
+             lived_s, how, code, (unsigned)s_link, rssi, queue, (unsigned)s_tx_audio_frames,
+             (unsigned)s_tx_text_frames, (unsigned)s_tx_audio_failed, (unsigned)s_rx_audio_msgs,
+             (unsigned)s_rx_text_msgs, (unsigned)s_tx_max_ms, (unsigned)s_tx_slow);
+}
+
+void ws_session_stats(ws_session_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    out->tx_audio_frames = s_tx_audio_frames;
+    out->tx_text_frames = s_tx_text_frames;
+    out->tx_audio_failed = s_tx_audio_failed;
+    out->rx_audio_msgs = s_rx_audio_msgs;
+    out->rx_text_msgs = s_rx_text_msgs;
+    out->tx_max_ms = s_tx_max_ms;
+    out->tx_slow = s_tx_slow;
+    out->link = s_link;
 }
 
 /* Percent-encode anything that is not unreserved in a URI (RFC 3986), so an
@@ -137,10 +182,15 @@ static void send_start_frame(esp_websocket_client_handle_t client) {
         ESP_LOGE(TAG, "could not send the start frame");
         return;
     }
+    s_tx_text_frames++;
     ESP_LOGI(TAG, "session %s -> %s", session, device);
 }
 
 static void handle_close(uint16_t code) {
+    /* Remembered for the session-end line: a 1006 is the "no close frame"
+     * case and must not be classified as a clean end just because the event is
+     * called CLOSED. */
+    s_close_code = (int)code;
     /* 1008 is policy: a wrong key, or voice switched off on the server.
      * Retrying will not fix it, so it is worth saying so plainly. */
     switch (code) {
@@ -183,6 +233,15 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             ESP_LOGI(TAG, "connected");
             s_connected_ms = esp_timer_get_time() / 1000;
             s_end_reported = false;
+            s_link++;
+            s_close_code = -1;
+            s_tx_audio_frames = 0;
+            s_tx_text_frames = 0;
+            s_tx_audio_failed = 0;
+            s_rx_audio_msgs = 0;
+            s_rx_text_msgs = 0;
+            s_tx_max_ms = 0;
+            s_tx_slow = 0;
             satellite_on_ws_connected();
             send_start_frame(client);
             break;
@@ -190,6 +249,16 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         case WEBSOCKET_EVENT_DATA:
             if (data == NULL) {
                 break;
+            }
+            /* One message can arrive in several DATA events; the first has
+             * payload_offset 0, so counting only that makes the device's
+             * message count comparable with the server's frame count. */
+            if (data->payload_offset == 0) {
+                if (data->op_code == 0x02) {
+                    s_rx_audio_msgs++;
+                } else if (data->op_code == 0x01) {
+                    s_rx_text_msgs++;
+                }
             }
             /* 0x01 is a text frame; 0x02 is the answer's audio. */
             if (data->op_code == 0x02) {
@@ -231,6 +300,12 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
              * uninitialised memory, which reads like a real errno and is not. */
             const esp_websocket_error_type_t type =
                 data != NULL ? data->error_handle.error_type : WEBSOCKET_ERROR_TYPE_NONE;
+            if (type == WEBSOCKET_ERROR_TYPE_SERVER_CLOSE && data != NULL) {
+                /* A server-initiated close carries its code here, not in a
+                 * CLOSED event; without it 1011/1013 would look like "server
+                 * close" with no way to tell policy from a crash. */
+                s_close_code = (int)data->close_status_code;
+            }
             if (type == WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT) {
                 ESP_LOGW(TAG, "error: tcp transport (socket errno %d, esp_err 0x%x)",
                          data->error_handle.esp_transport_sock_errno,
@@ -289,7 +364,18 @@ esp_err_t ws_start(void) {
         /* The supervisor decides when to retry, so the client must not do it
          * behind our back: two reconnect loops would race. */
         .disable_auto_reconnect = true,
-        .network_timeout_ms = 10000,
+        /* Bounds the PING/PONG send path too: in 1.8.0 that path holds both
+         * locks while it calls esp_transport_ws_send_raw(..., this value), so
+         * a 10 s stall there would block inbound dispatch for 10 s. Two
+         * seconds is ample for a LAN connect and handshake. */
+        .network_timeout_ms = 2000,
+        /* TCP keepalive is belt-and-braces on top of the 10 s WS pings: it
+         * probes a silently dead path and keeps middlebox state fresh. Idle is
+         * above the ping interval so the probe can actually fire. */
+        .keep_alive_enable = true,
+        .keep_alive_idle = 20,
+        .keep_alive_interval = 5,
+        .keep_alive_count = 3,
     };
 
     s_client = esp_websocket_client_init(&cfg);
@@ -347,8 +433,24 @@ bool ws_send_audio(const int16_t *samples, size_t count) {
     bool sent = false;
     if (s_client != NULL && esp_websocket_client_is_connected(s_client)) {
         const int bytes = (int)(count * sizeof(int16_t));
+        const int64_t started = esp_timer_get_time();
         sent = esp_websocket_client_send_bin(s_client, (const char *)samples, bytes,
-                                             pdMS_TO_TICKS(100)) == bytes;
+                                             pdMS_TO_TICKS(1000)) == bytes;
+        /* Measured even when the send failed: the duration is exactly what the
+         * next budget decision needs, and the library aborts the socket on a
+         * transport error, so this is the last chance to record it. */
+        const uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - started) / 1000);
+        if (elapsed_ms > s_tx_max_ms) {
+            s_tx_max_ms = elapsed_ms;
+        }
+        if (elapsed_ms > 100) {
+            s_tx_slow++;
+        }
+        if (sent) {
+            s_tx_audio_frames++;
+        } else {
+            s_tx_audio_failed++;
+        }
     }
     xSemaphoreGive(s_lock);
     return sent;
@@ -362,7 +464,12 @@ bool ws_send_text(const char *text) {
     bool sent = false;
     if (s_client != NULL && esp_websocket_client_is_connected(s_client)) {
         const int len = (int)strlen(text);
+        /* Kept at 1 s: the supervisor sends the keepalive from the same task
+         * that watches for reconnects, so a 2 s budget would delay recovery. */
         sent = esp_websocket_client_send_text(s_client, text, len, pdMS_TO_TICKS(1000)) == len;
+        if (sent) {
+            s_tx_text_frames++;
+        }
     }
     xSemaphoreGive(s_lock);
     return sent;

@@ -55,6 +55,7 @@ Binary frames only ever carry audio: **mono, little-endian signed 16-bit PCM**.
 | start | `{"session_id": "...", "device_id": "...", "output_sample_rate": 16000 \| 24000, "wake_word": "auto"}` | **Must be the first message.** Validated by `VoiceStartRequest`; a bad one is refused with `1003`. Everything but `session_id` is optional (`24000` and `"auto"` defaults) |
 | audio | binary PCM at `voice_input_sample_rate` (16 kHz) | Any frame size; the endpointer re-frames into 512-sample windows |
 | stop | `{"type": "stop"}` | Ends the session; any turn in flight is cancelled. Any other `type` is logged and ignored |
+| keepalive | `{"type": "keepalive"}` | The satellite sends one when the uplink has been quiet for 20 s. It resets the server's **application** idle timer (`voice_idle_timeout_seconds`), which WS ping/pong does not; it never starts a turn |
 
 ### Server → client
 
@@ -557,7 +558,8 @@ Read it this way:
 | `voice turn ignored: no wake word (speech=…, since_arm=…)` | your own pause exceeded the permit (`since_arm` sits just above the window on the pause path), or the permit was already consumed |
 | `voice turn accepted (wake_lead=-0.42s)` | negative = one breath; positive = exactly how long you paused |
 | `voice wake detector ready (realtime=…)` | CPU headroom; below ~5× is a warning |
-| `voice session closed: <reason>` | exactly one per socket: `client gone`, `idle timeout`, or the exception class |
+| `voice session closed: <reason> (code=…, session=…)` | exactly one per socket: `client gone`, `idle timeout`, or the exception class, plus the ASGI/transport close code (`none` when the transport did not report one) |
+| `voice session stats: …` | cumulative every 5 min and once at close: audio frames/seconds in and out, turns, detections, rejections, keepalives, active-stream gaps, send timings and failures. `max_gap_s` covers gaps up to 30 s **while a turn is in flight**; `gaps_gt_1s` counts longer ones, so an idle minute cannot dominate the percentile. `tx_max_send_ms`/`tx_slow_sends` cover audio frames only |
 
 ## Known limitations
 

@@ -109,3 +109,23 @@ bool wifi_wait_connected(TickType_t timeout) {
     EventBits_t bits = xEventGroupWaitBits(s_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, timeout);
     return (bits & WIFI_CONNECTED_BIT) != 0;
 }
+
+int wifi_rssi(void) {
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return -127;
+    }
+    return ap.rssi;
+}
+
+void wifi_rssi_text(char *out, size_t len) {
+    if (out == NULL || len == 0) {
+        return;
+    }
+    const int dbm = wifi_rssi();
+    if (dbm == -127) {
+        snprintf(out, len, "n/a");
+    } else {
+        snprintf(out, len, "%d", dbm);
+    }
+}

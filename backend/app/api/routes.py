@@ -49,10 +49,11 @@ from app.api.schemas import (
 )
 from app.core.config import settings
 from app.core.observability import enrich_trace, mark_turn_failed, turn_span
+from app.core.timing import monotonic_now
 from app.graph.constants import ANSWER_NODES
 from app.graph.utils import content_to_str, get_last_message
 from app.voice.registry import SessionSlots, VoiceProviders
-from app.voice.session import Inbound, Outbound, Send, VoiceSession
+from app.voice.session import Inbound, Outbound, Send, VoiceSession, _FrameClock
 from app.voice.wake import WakeWordUnavailable
 
 logger = logging.getLogger(__name__)
@@ -63,13 +64,16 @@ class _CloseReason:
 
     The receive loop is an async generator, so it cannot return a value to the
     handler that drives it. A single-cell holder carries the reason out without
-    turning ordinary endings into exceptions.
+    turning ordinary endings into exceptions. `code` is the RFC 6455 status the
+    peer or the transport reported, which is what separates a clean close from
+    a vanished connection in a capture.
     """
 
-    __slots__ = ("value",)
+    __slots__ = ("code", "value")
 
     def __init__(self, value: str) -> None:
         self.value = value
+        self.code: int | None = None
 
 
 router = APIRouter()
@@ -564,11 +568,13 @@ async def _serve_voice(websocket: WebSocket, providers: VoiceProviders) -> None:
     )
     logger.info("voice session starting (output_rate=%d)", start.output_sample_rate)
     reason = _CloseReason("client gone")
+    clock = _FrameClock()
 
     try:
-        await session.run(_inbound_frames(websocket, reason))
-    except WebSocketDisconnect:
+        await session.run(_inbound_frames(websocket, reason, clock), clock=clock)
+    except WebSocketDisconnect as exc:
         reason.value = "client gone"
+        reason.code = exc.code
         return
     except WakeWordUnavailable:
         # Fail closed by closing: the session has already sent its one error
@@ -576,6 +582,7 @@ async def _serve_voice(websocket: WebSocket, providers: VoiceProviders) -> None:
         # socket. Closing is also the only thing the satellite reacts to — it
         # reconnects with backoff and gets a fresh detector.
         reason.value = "wake word unavailable"
+        reason.code = 1011
         logger.error("voice wake detector failed; closing with 1011")
         # The session already sent the one error frame that explains this; a second
         # one would arrive after the client has been told the turn failed. Close
@@ -586,6 +593,8 @@ async def _serve_voice(websocket: WebSocket, providers: VoiceProviders) -> None:
         # Same policy as the text socket: log it, tell the client best-effort,
         # then re-raise so Starlette closes with 1011.
         reason.value = f"failed ({type(exc).__name__})"
+        code = getattr(exc, "code", None)
+        reason.code = code if isinstance(code, int) else 1011
         logger.exception("voice session failed")
         try:
             await websocket.send_json({"type": "error", "detail": "voice failed"})
@@ -595,8 +604,14 @@ async def _serve_voice(websocket: WebSocket, providers: VoiceProviders) -> None:
     finally:
         # ONE line, whatever ended the session: a vanished client used to be
         # visible only as an ASGI traceback, and transport investigations need
-        # exactly this field to be greppable.
-        logger.info("voice session closed: %s", reason.value)
+        # exactly these fields to be greppable. The stats line is emitted by the
+        # session itself, so a failed send cannot suppress it.
+        logger.info(
+            "voice session closed: %s (code=%s, session=%s)",
+            reason.value,
+            "none" if reason.code is None else reason.code,
+            session.session_label,
+        )
         await _close_quietly(websocket)
 
 
@@ -624,7 +639,7 @@ async def _next_message(websocket: WebSocket) -> MutableMapping[str, Any] | None
 
 
 async def _inbound_frames(
-    websocket: WebSocket, reason: _CloseReason
+    websocket: WebSocket, reason: _CloseReason, clock: _FrameClock
 ) -> AsyncIterator[Inbound]:
     """Yield the client's frames: raw audio, or a control dict.
 
@@ -635,6 +650,8 @@ async def _inbound_frames(
     Args:
         websocket: An accepted socket.
         reason: Holder that records why the loop ended, for the close log.
+        clock: Stamped immediately after `receive()` returns, before the yield,
+            so the session measures network arrival rather than handler time.
 
     Yields:
         Binary audio frames and parsed control frames. A malformed text frame is
@@ -647,7 +664,10 @@ async def _inbound_frames(
             return
         if message["type"] == "websocket.disconnect":
             reason.value = "client gone"
+            code = message.get("code")
+            reason.code = code if isinstance(code, int) else None
             return
+        clock.received_at = monotonic_now()
         audio = message.get("bytes")
         if audio is not None:
             yield audio

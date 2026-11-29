@@ -75,10 +75,15 @@ cd ~/wake-soak/20261113T091500Z
 tail -f backend.log | grep -E "wake word|turn (accepted|ignored)|session (open|closed)"
 ```
 
-**6. Stop it.** `soak-down` ends the capture *and* the stack it started, and records the window end.
-Use `soak-stop` instead if you want to keep talking to the assistant afterwards.
+**6. Force one clean close, then stop it.** nginx writes its access line when a session
+**ends**, so a healthy F1 run with one long session would otherwise contribute no `rt=`
+row. `soak-forced-close` records `forced_close_utc` in `META` **before** restarting the
+backend, and the report excludes sessions and raw transport lines inside
+`[forced_close_utc, +120 s]` as `forced close (excluded)`. Verify the device line says
+`close frame code=1012`; if it does not, the recorded window still covers it.
 
 ```bash
+make soak-forced-close
 make soak-down
 #   backend: stopped (pgid 49129)
 #   frontend: stopped (pgid 49194)
@@ -122,12 +127,16 @@ written into it by `make soak-up`:
   20261112T170218Z/          <- one soak, named for its UTC start
     satellite-soak.log       the serial console: idf.py monitor in a pty
     backend.log              docker logs -t -f, with api_key= redacted
-    frontend.log             the same for nginx
+    frontend.log             the same for nginx, with one rt= line per closed session
     META                     what the run actually was
     report.json              written by soak_report.py
   20261109T185944Z/          <- the 47-hour soak, named for its clock anchor
   current                    a one-line pointer at the newest run
 ```
+
+The frontend is the **released** image; the soak overlay mounts the working-tree
+`frontend/nginx.conf` read-only and `soak-up` restarts the container so a file-only change is
+picked up. That is what makes the `rt=` lines below exist without rebuilding the SPA.
 
 The directory name is the label: a log path answers "which soak is this from" without opening
 anything, two captures can never overwrite, interleave with or append to one another, and
@@ -405,7 +414,18 @@ different p50 on the same data.
 | Section | Metric | Source line | Denominator | Why it matters |
 |---|---|---|---|---|
 | Sessions | `device sessions ended` | `session ended after N s` | — | the device's own count of socket lifetimes |
-| Sessions | `loss signature` | `transport_poll_write` | losses | one per loss means a single signature: a stalled write, not a protocol error |
+| Sessions | `loss signature` | `transport_poll_write` | sessions | **raw line** count, outside the forced-close window; diagnostic, not the acceptance unit |
+| Sessions | `losses (predicate)` | `session ended after …` | device sessions | a session end matching the loss predicate: `(none)`, `tcp transport`, `pong timeout`, `handshake`, `unknown`, `disconnected`, or `close frame`/`server close` with a code outside 1000/1001/1012 |
+| Sessions | `losses/hour (predicate)` | same | window hours | the reconnect rate in sessions/hour |
+| Sessions | `close codes` | `session ended … code=…` | sessions | device close code preferred; the server line may be absent after a forced backend restart |
+| Sessions | `forced close (excluded)` | `forced_close_utc` + `session ended` | — | sessions and raw lines the deliberate restart removed from the loss count |
+| Sessions | `server sessions closed (deduplicated)` | `voice session closed:` | same window | one per socket; `server sessions opened` may exceed it by one at the window end |
+| Sessions | `server rx audio frames p50`, `server max active gap p90`, `server gaps > 1 s (total)` | `voice session stats:` | sessions | last cumulative line per session; gaps are audio-only and counted while a turn is in flight |
+| Sessions | `server tx max ms p50/max`, `server slow sends`, `server audio sends failed` | `voice session stats:` | sessions | audio sends only; the last line per session wins |
+| Sessions | `device RSSI p50` | `session stats` / `session ended` | samples | every periodic line is a sample; this p50 is across sessions/lines, not time-weighted |
+| Sessions | `uplink queue at loss p50/max` | `session ended` matching the loss predicate | losses | never taken from a periodic line; the capacity is 11 usable frames |
+| Sessions | `device tx max ms p50/max`, `device slow sends`, `device audio sends failed` | both device lines | links | a session-end line supersedes the last periodic line for its `link=` |
+| Sessions | `nginx session p50/p90` | `"GET /ws/voice" … rt=` | closed sessions | `$request_time` is the whole upgraded-connection duration; no `rt=` means the old nginx format, which reports absent |
 | Sessions | `no close frame received` | `close frame` | losses | zero proves the peer never closed cleanly, so the teardown is local or on the path |
 | Sessions | `uplink frames failed` | `failed=1` | losses | the counter that increments while the transport is down |
 | Sessions | `p50` / `p90` / `max` | duration list | `n=` | p50 near 60 s means idle timeouts, not user behaviour |
@@ -437,6 +457,9 @@ different p50 on the same data.
    different moments. The comparison prints both lengths and warns that the counts below are totals,
    not rates. Two soaks of 2 h and 47 h are comparable in shape, not in totals — normalise before you
    conclude anything.
+5. **One deliberate exception:** a run that validates O1a + F1 together changes the firmware by
+   definition, so pass `ALLOW_FIRMWARE_CHANGE=1` (or `--allow-firmware-change`). It validates the
+   combination, not F1 alone; the per-label evidence is what separates the causes if losses remain.
 
 ## 8. Soak #2 wants labelled utterances
 

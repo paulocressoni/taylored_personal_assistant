@@ -723,6 +723,13 @@ cmd_runs() {
 cmd_meta() {
     _require_run || return 1
     local mode="${1:-write}" started="${2:-}"
+    if [ "$mode" = forced-close ]; then
+        # Written BEFORE the restart by `make soak-forced-close`: a timestamp
+        # taken afterwards would sit past the close line and the report's
+        # [t, +120 s] exclusion window would miss it.
+        echo "forced_close_utc=${started:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" >> "$SOAK_RUN_DIR/META"
+        return 0
+    fi
     if [ "$mode" != append ]; then
         # META describes one run and is written once, by `soak-up`, after the
         # stack is up. Rewriting it later would drop the facts `start` appended
@@ -795,7 +802,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
         status) cmd_status ;;
         meta) shift; cmd_meta "${1:-write}" "${2:-}" ;;
         *)
-            echo "usage: $(basename "$0") {plan|runs|stack-state|preflight|start|stop|status|meta [append]}" >&2
+            echo "usage: $(basename "$0") {plan|runs|stack-state|preflight|start|stop|status|meta [append|forced-close]}" >&2
             exit 2
             ;;
     esac

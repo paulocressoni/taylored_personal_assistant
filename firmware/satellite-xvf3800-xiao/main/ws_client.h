@@ -39,3 +39,25 @@ bool ws_send_text(const char *text);
  * @return true when the frame was accepted by the transport.
  */
 bool ws_send_audio(const int16_t *samples, size_t count);
+
+/** Cumulative per-link transport counters, read by the supervisor. */
+typedef struct {
+    uint32_t tx_audio_frames; /* successful ws_send_audio() calls */
+    uint32_t tx_text_frames;  /* text frames, including the start frame */
+    uint32_t tx_audio_failed; /* failed audio sends */
+    uint32_t rx_audio_msgs;   /* binary messages, counted once per message */
+    uint32_t rx_text_msgs;    /* text messages, counted once per message */
+    uint32_t tx_max_ms;       /* slowest audio send on this link */
+    uint32_t tx_slow;         /* audio sends slower than 100 ms */
+    uint32_t link;            /* 1-based connection number */
+} ws_session_stats_t;
+
+/**
+ * Copy the current link counters.
+ *
+ * Lock-free on purpose: the supervisor must never wait behind an audio send,
+ * and a mixed snapshot is acceptable for diagnostics.
+ *
+ * @param out Destination; ignored when NULL.
+ */
+void ws_session_stats(ws_session_stats_t *out);

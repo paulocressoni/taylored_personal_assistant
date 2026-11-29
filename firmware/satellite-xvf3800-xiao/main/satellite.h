@@ -83,3 +83,18 @@ void satellite_on_ws_connected(void);
 void satellite_on_ws_text(const char *json, size_t len);
 void satellite_on_ws_binary(const uint8_t *data, size_t len);
 void satellite_on_ws_down(void);
+
+/**
+ * Report how many microphone frames are waiting for the uplink.
+ *
+ * @return Used frames, or -1 when the lock could not be taken.
+ */
+int satellite_uplink_depth(void);
+
+/**
+ * Render the uplink depth for a log line.
+ *
+ * @param out Buffer for `3/11` or `n/a`.
+ * @param len Capacity of `out`.
+ */
+void satellite_uplink_text(char *out, size_t len);

@@ -3,5 +3,6 @@
 dependencies:
   idf: ">=5.4"
   # The WebSocket client is kept out of the ESP-IDF core and versioned
-  # separately, so it is pinned by range here. 1.8.0 is what resolves today.
-  espressif/esp_websocket_client: "^1.2.0"
+  # separately. Pinned exactly because the transport diagnostics and the separate
+  # TX/RX lock depend on the 1.8.0 Kconfig symbols and lock behaviour.
+  espressif/esp_websocket_client: "1.8.0"

@@ -1,2 +1,4 @@
 2026-01-01T00:00:02.000000001Z 2026/01/01 00:00:02 [warn] 33#33: *10 upstream sent duplicate header line: "date:", ignored while reading response header from upstream
-172.18.0.10 - - [01/Jan/2026:00:00:02 +0000] "GET /ws/voice?api_key=REDACTED HTTP/1.1" 101 0 "-" "-"
+2026-01-01T00:00:07.500000001Z 172.18.0.10 "GET /ws/voice" 101 rt=5.0 urt=0.01 sent=16000
+2026-01-01T00:00:31.000000001Z 172.18.0.10 "GET /ws/voice" 101 rt=3.0 urt=0.01 sent=32000
+2026-01-01T00:30:10.000000001Z 172.18.0.10 "GET /ws/voice" 101 rt=1798.0 urt=0.01 sent=3904000

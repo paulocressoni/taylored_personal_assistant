@@ -12,7 +12,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,7 +21,9 @@ from scripts.soak_report import (
     ANCHOR_TOLERANCE_S,
     LogError,
     Section,
+    _meta_time,
     build_gate,
+    build_sessions,
     compare,
     derive_anchor,
     latest_event,
@@ -101,7 +103,7 @@ def test_session_numbers_match_the_fixture() -> None:
 
     assert sessions["device sessions ended"] == "3"
     assert sessions["server sessions opened"] == "3"
-    assert sessions["server sessions closed"] == "3"
+    assert sessions["server sessions closed (deduplicated)"] == "3"
     assert sessions["loss signature"] == "3 transport_poll_write"
     assert sessions["no close frame received"] == "0"
     assert sessions["mean"] == "602 s"
@@ -573,9 +575,9 @@ def test_until_falls_back_to_the_last_recorded_line(
     err = capsys.readouterr().err
     assert "from the last line in the capture" in err
     written = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-    # The fixture's newest line is at 00:00:31, and the bound is exclusive, so it
-    # has to sit one second later or the final line would fall outside.
-    assert written["meta"]["until"] == "2026-01-01T00:00:32+00:00"
+    # The fixture's newest line is the 1798 s nginx session closing at
+    # 00:30:10. The bound is exclusive, so it has to sit one second later.
+    assert written["meta"]["until"] == "2026-01-01T00:30:11+00:00"
 
 
 def test_latest_event_ignores_lines_without_a_timestamp(tmp_path: Path) -> None:
@@ -587,3 +589,109 @@ def test_latest_event_ignores_lines_without_a_timestamp(tmp_path: Path) -> None:
     )
 
     assert latest_event(tmp_path) == datetime(2026, 1, 1, 0, 0, 13, tzinfo=UTC)
+
+
+def _sessions_from(
+    satellite: list[str] | None,
+    backend: list[str] | None = None,
+    frontend: list[str] | None = None,
+    *,
+    forced_close_at: datetime | None = None,
+) -> tuple[Section, dict]:
+    """Build the Sessions section from synthetic lines."""
+    return build_sessions(
+        satellite,
+        backend or [],
+        frontend,
+        BOOT,
+        UNTIL,
+        forced_close_at,
+    )
+
+
+def test_the_loss_predicate_counts_none_1006_and_server_errors() -> None:
+    satellite = [
+        "I (1000) ws: session ended after 10 s (none) code=none",
+        "I (2000) ws: session ended after 10 s (close frame) code=1006",
+        "I (3000) ws: session ended after 10 s (close frame) code=1000",
+        "I (4000) ws: session ended after 10 s (server close) code=1011",
+        "I (5000) ws: session ended after 10 s (server close) code=1012",
+        "I (6000) ws: session ended after 10 s (disconnected) code=none",
+    ]
+
+    section, data = _sessions_from(satellite)
+
+    assert data["losses"] == 4
+    assert {label: value for label, value, _d in section.rows}[
+        "losses (predicate)"
+    ] == "4"
+
+
+def test_a_raw_transport_line_counts_once_and_the_forced_window_excludes_it() -> None:
+    satellite = [
+        "E (1500) transport_ws: Error transport_poll_write",
+        "I (2000) ws: session ended after 10 s (close frame) code=1000",
+        "E (2500) transport_ws: Error transport_poll_write",
+        "I (200000) ws: session ended after 10 s (none) code=none",
+    ]
+    forced = BOOT + timedelta(seconds=2)
+
+    section, data = _sessions_from(satellite, forced_close_at=forced)
+    rows = {label: value for label, value, _d in section.rows}
+
+    assert data["poll_write"] == 1
+    assert data["forced_raw"] == 1
+    assert data["forced_sessions"] == 1
+    assert data["losses"] == 1
+    assert rows["loss signature"] == "1 transport_poll_write"
+    assert rows["forced close (excluded)"] == "1 sessions, 1 raw lines"
+
+
+def test_a_new_style_nginx_line_is_read_and_an_old_one_is_absent() -> None:
+    new = [
+        '2026-01-01T00:00:10.000000001Z 172.18.0.10 "GET /ws/voice" 101 rt=5.0 urt=0.01 sent=1'
+    ]
+    old = [
+        (
+            "2026-01-01T00:00:10.000000001Z 172.18.0.10 - - [01/Jan/2026:00:00:10 +0000] "
+            '"GET /ws/voice?api_key=REDACTED HTTP/1.1" 101 0 "-" "-"'
+        )
+    ]
+
+    section, data = _sessions_from(None, frontend=new)
+    rows = {label: value for label, value, _d in section.rows}
+    assert rows["nginx session p50"] == "5 s"
+    assert data["nginx_sessions"] == [5.0]
+
+    old_section, _old_data = _sessions_from(None, frontend=old)
+    old_rows = {label: value for label, value, _d in old_section.rows}
+    assert old_rows["nginx session p50"].startswith("n/a (old nginx format)")
+
+
+def test_meta_time_returns_the_last_entry(tmp_path: Path) -> None:
+    (tmp_path / "META").write_text(
+        "forced_close_utc=2026-01-01T00:00:00Z\n"
+        "forced_close_utc=2026-01-01T00:10:00Z\n"
+        "forced_close_utc=not-a-time\n",
+        encoding="utf-8",
+    )
+
+    assert _meta_time(tmp_path, "forced_close_utc") == datetime(
+        2026, 1, 1, 0, 10, tzinfo=UTC
+    )
+
+
+def test_the_renamed_close_metric_has_no_numeric_delta() -> None:
+    current = {
+        "meta": {"schema_version": 2, "anchor_source": "pairs"},
+        "sections": {"Sessions": [["server sessions closed (deduplicated)", "3", ""]]},
+    }
+    previous = {
+        "meta": {"schema_version": 2, "anchor_source": "pairs"},
+        "sections": {"Sessions": [["server sessions closed", "6", ""]]},
+    }
+
+    code, text = compare(current, previous)
+
+    assert code == 0
+    assert "6 -> 3" not in text

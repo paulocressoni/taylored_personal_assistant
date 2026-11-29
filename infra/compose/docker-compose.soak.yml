@@ -32,3 +32,13 @@ services:
   backend:
     image: taylored-assistant-backend:soak-local
     pull_policy: never
+
+  # The soak runs the RELEASED frontend image, so a working-tree edit to
+  # frontend/nginx.conf would never reach it. Mount the file over the image's
+  # default config instead of rebuilding the SPA (which would also need the
+  # production VITE_API_KEY baked in). `soak-up` restarts the container so a
+  # file-only change is picked up; the first run after this volume was added is
+  # recreated by `up` because the service config changed.
+  frontend:
+    volumes:
+      - ../../frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro
