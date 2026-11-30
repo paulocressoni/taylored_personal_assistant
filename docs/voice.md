@@ -580,9 +580,10 @@ what shows it:
   over 1 s.
 - RSSI p50 is **−31 dBm**, so this is not a weak-signal problem.
 - Every surviving stall was ≤ 984 ms and every loss was a write that crossed the
-  1 s budget, so **2000 ms is the recorded next step** — a one-line change that
-  still needs its own soak before it can be claimed. This capture validates the
-  1 s build only; the diagnostics are already in place to judge the next value.
+  1 s budget, so the budget was **doubled to 2000 ms** and the tree carries that
+  value. This capture validates the **1 s** build only; the 2 s build is waiting
+  for the confirming soak, and the same diagnostics will show whether the
+  residual disappears or whether the remaining cause is the Wi-Fi path itself.
 
 F1 also removed the 30-minute ceiling: `>=1790 s sessions` dropped from 23 to 3,
 and the longest session ran 19.9 hours. Latency improved for a different reason

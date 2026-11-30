@@ -434,11 +434,14 @@ bool ws_send_audio(const int16_t *samples, size_t count) {
     if (s_client != NULL && esp_websocket_client_is_connected(s_client)) {
         const int bytes = (int)(count * sizeof(int16_t));
         const int64_t started = esp_timer_get_time();
-        /* The value the 23 h soak measured: every surviving stall was <= 984 ms
-         * and all seven losses were writes that crossed this budget, so raising
-         * it is the recorded follow-up — not a change this capture validated. */
+        /* 2 s: the 23 h soak on the 1 s value measured every SURVIVING stall at
+         * <= 984 ms, in a plateau series (150/170/225/278/431/517/634/866 ms)
+         * that is a TCP retransmission backoff, and every loss was a write that
+         * crossed the budget. Holding tx_lock this long is safe: a PING that
+         * cannot take it is skipped ("Could not lock ... for PING"), not fatal,
+         * and the PONG watchdog (120 s) still ends a genuinely dead link. */
         sent = esp_websocket_client_send_bin(s_client, (const char *)samples, bytes,
-                                             pdMS_TO_TICKS(1000)) == bytes;
+                                             pdMS_TO_TICKS(2000)) == bytes;
         /* Measured even when the send failed: the duration is exactly what the
          * next budget decision needs, and the library aborts the socket on a
          * transport error, so this is the last chance to record it. */
