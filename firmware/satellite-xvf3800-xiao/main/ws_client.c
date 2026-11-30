@@ -434,8 +434,14 @@ bool ws_send_audio(const int16_t *samples, size_t count) {
     if (s_client != NULL && esp_websocket_client_is_connected(s_client)) {
         const int bytes = (int)(count * sizeof(int16_t));
         const int64_t started = esp_timer_get_time();
+        /* Two seconds, not one: the 23 h F1 soak measured every surviving stall
+         * at <= 984 ms in a plateau series (150, 170, 225, 278, 431, 517, 634,
+         * 866 ms) that is the signature of a TCP retransmission backoff on the
+         * Wi-Fi path, and every loss was a write that crossed the 1 s budget.
+         * Doubling it costs at most 1.8 s of dropped speech (the ring holds
+         * 220 ms) against a full session restart. */
         sent = esp_websocket_client_send_bin(s_client, (const char *)samples, bytes,
-                                             pdMS_TO_TICKS(1000)) == bytes;
+                                             pdMS_TO_TICKS(2000)) == bytes;
         /* Measured even when the send failed: the duration is exactly what the
          * next budget decision needs, and the library aborts the socket on a
          * transport error, so this is the last chance to record it. */

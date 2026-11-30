@@ -550,6 +550,45 @@ Read it this way:
   needs *near misses*, and nothing below 0.50 is logged. That is the next instrumentation step; until
   then the honest statement is "the gate rejects the room and accepts the phrase", not a percentage.
 
+### Transport stability after O1a + F1
+
+The 47-hour baseline lost **520 sessions in 93.8 h (10.6/h)**, every one a
+`transport_poll_write` after the 100 ms write budget, with a hard ceiling at
+**1798 s**. The 23.2 h re-run on `v0.5.0-2-gf5915b2` (firmware with the O1a
+diagnostics and the F1 transport changes, capture `20261129T182358Z`, report
+numbers in [`soak.md`](soak.md)):
+
+| What | Baseline | O1a + F1 |
+|---|---|---|
+| losses | 520 in 93.8 h · **10.6/h** | **7 in 23.2 h · 0.3/h** (−97 %) |
+| longest session | 1799 s (20 sessions at 1798 s) | **19.9 h** (71 712 s), then 8340 s |
+| `>=1790 s` sessions | 23 | 3, none at 1798 s |
+| close codes | `(none)` ×520 | `code=none` ×7, `code=1012` ×1 (the forced close) |
+| ASGI exceptions | 521 | 0 |
+
+The remaining seven are **a different failure**, and the new instrumentation is
+what shows it:
+
+- `uplink queue at loss` is **11/11 on all seven** — the ring was already full,
+  which is the expected consequence of a write that blocks longer than the
+  ring's ~220 ms, not an independent cause.
+- `device tx max ms p50` is **867 ms** across eight sessions, with **305 sends
+  over 100 ms** and **0 failed sends** — stalls of 150, 170, 225, 278, 431, 517,
+  634 and 866 ms. That quantisation is the signature of a **TCP retransmission
+  backoff on the Wi-Fi path**, not of a slow server: the server's own
+  `tx_max_send_ms` never exceeded **1.8 ms** and it recorded **0** receive gaps
+  over 1 s.
+- RSSI p50 is **−31 dBm**, so this is not a weak-signal problem.
+- Every surviving stall was ≤ 984 ms and every loss was a write that crossed the
+  1 s budget, so the budget was **doubled to 2000 ms** (ring loss up to ~1.8 s
+  of speech against a full reconnect). That value is the open question the next
+  soak answers; the diagnostics are already in place to say whether it holds.
+
+F1 also removed the 30-minute ceiling: `>=1790 s sessions` dropped from 23 to 3,
+and the longest session ran 19.9 hours. Latency improved for a different reason
+(the routing collapse in the same release): `first_audio_ms` p50 went from
+**3.39 s to 2.06 s** and `graph_ttft_ms` p50 from **2.05 s to 0.77 s**.
+
 ### Reading the log
 
 | Line | What it answers |
@@ -559,7 +598,9 @@ Read it this way:
 | `voice turn accepted (wake_lead=-0.42s)` | negative = one breath; positive = exactly how long you paused |
 | `voice wake detector ready (realtime=…)` | CPU headroom; below ~5× is a warning |
 | `voice session closed: <reason> (code=…, session=…)` | exactly one per socket: `client gone`, `idle timeout`, or the exception class, plus the ASGI/transport close code (`none` when the transport did not report one) |
-| `voice session stats: …` | cumulative every 5 min and once at close: audio frames/seconds in and out, turns, detections, rejections, keepalives, active-stream gaps, send timings and failures. `max_gap_s` covers gaps up to 30 s **while a turn is in flight**; `gaps_gt_1s` counts longer ones, so an idle minute cannot dominate the percentile. `tx_max_send_ms`/`tx_slow_sends` cover audio frames only |
+| `voice session stats: …` | cumulative every 5 min and once at close: audio frames/seconds in and out, turns, detections, rejections, keepalives, active-stream gaps, send timings and failures. `max_gap_s` covers gaps up to 30 s **while a turn is in flight**; `gaps_gt_1s` counts longer ones, so an idle minute cannot dominate the percentile. `tx_max_send_ms`/`tx_slow_sends` cover audio frames only. Sessions are delimited by `voice session open`, not by `session=`: the satellite reuses one id for every socket |
+| `sat: session stats link=… rssi=… queue=…` | the satellite's once-a-minute line, emitted **only while a link is up**; `link` joins it to the `session ended` line |
+| `session ended after … (how) code=… link=…` | the satellite's one-per-socket line: `code=none` is the transport's "no close frame" case, `queue=11/11` means the ring was saturated, `tx_max_ms`/`tx_slow` are the send stalls that decide the budget |
 
 ## Known limitations
 

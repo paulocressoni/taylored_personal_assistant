@@ -571,26 +571,44 @@ def build_sessions(
         if _is_session_loss(parsed["how"], parsed["code"]):
             losses.append(when)
 
-    backend_closes: list[dict[str, Any]] = []
-    server_samples: dict[str, dict[str, Any]] = {}
+    # A server session is delimited by `voice session open`, NOT keyed by
+    # `session=`: the satellite sends one fixed id (`sat-<device>`) for every
+    # socket it ever opens, so a dict keyed by it would collapse a whole soak
+    # into one entry. The stats line is written by the session's `finally`
+    # before the route's close line, but a close is not what ends the group —
+    # only the next open does, which keeps a stats line that arrives after its
+    # close attached to the right socket.
+    server_sessions: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
     for line in backend:
         if not _in_window(line, until, boot):
             continue
-        close = _CLOSE.search(line)
-        if close is not None:
-            backend_closes.append(
-                {"code": close.group("code"), "session": close.group("session")}
-            )
+        if '"voice session open' in line:
+            current = {"stats": None, "close": None}
+            server_sessions.append(current)
+            continue
+        if current is None:
+            if _SERVER_STATS.search(line) is None and _CLOSE.search(line) is None:
+                continue
+            # A capture that starts mid-session has no open line to anchor the
+            # first group; the first stats or close line opens one.
+            current = {"stats": None, "close": None}
+            server_sessions.append(current)
         stats = _SERVER_STATS.search(line)
         if stats is not None:
-            # The last cumulative line per session wins.
-            server_samples[stats.group("session")] = _server_sample(stats)
+            # The last cumulative line for this socket wins.
+            current["stats"] = _server_sample(stats)
+        close = _CLOSE.search(line)
+        if close is not None:
+            current["close"] = {
+                "code": close.group("code"),
+                "session": close.group("session"),
+            }
 
-    opens = sum(
-        1
-        for line in backend
-        if '"voice session open' in line and _in_window(line, until, boot)
-    )
+    backend_closes = [
+        session["close"] for session in server_sessions if session["close"] is not None
+    ]
+    opens = len(server_sessions)
     closes = len(backend_closes)
 
     if satellite is None:
@@ -738,47 +756,47 @@ def build_sessions(
         section.add("device slow sends (>100 ms, total)", device_tx_slow)
         section.add("device audio sends failed (total)", device_tx_failed)
 
-        samples = list(server_samples.values())
-        rx_frames = [sample["rx_frames"] for sample in samples]
-        section.add(
-            "server rx audio frames p50",
-            f"{percentile([float(v) for v in rx_frames], 0.5):.0f}"
-            if rx_frames
-            else None,
-            f"n={len(rx_frames)}",
-        )
-        gaps = _only([sample["max_gap"] for sample in samples])
-        section.add(
-            "server max active gap p90",
-            f"{percentile([float(v) for v in gaps], 0.9):.2f} s" if gaps else None,
-            f"n={len(gaps)}",
-        )
-        section.add(
-            "server gaps > 1 s (total)",
-            sum(sample["gaps_gt_1s"] for sample in samples),
-            f"{len(samples)} sessions",
-        )
-        send_max = [sample["tx_max_send"] for sample in samples]
-        section.add(
-            "server tx max ms p50",
-            f"{percentile(send_max, 0.5):.1f} ms" if send_max else None,
-            f"n={len(send_max)}",
-        )
-        section.add(
-            "server tx max ms max",
-            f"{max(send_max):.1f} ms" if send_max else None,
-            f"n={len(send_max)}",
-        )
-        section.add(
-            "server slow sends (>100 ms, total)",
-            sum(sample["tx_slow"] for sample in samples),
-            f"{len(samples)} sessions",
-        )
-        section.add(
-            "server audio sends failed (total)",
-            sum(sample["tx_failed"] for sample in samples),
-            f"{len(samples)} sessions",
-        )
+    samples = [
+        session["stats"] for session in server_sessions if session["stats"] is not None
+    ]
+    rx_frames = [sample["rx_frames"] for sample in samples]
+    section.add(
+        "server rx audio frames p50",
+        f"{percentile([float(v) for v in rx_frames], 0.5):.0f}" if rx_frames else None,
+        f"n={len(rx_frames)}",
+    )
+    gaps = _only([sample["max_gap"] for sample in samples])
+    section.add(
+        "server max active gap p90",
+        f"{percentile([float(v) for v in gaps], 0.9):.2f} s" if gaps else None,
+        f"n={len(gaps)}",
+    )
+    section.add(
+        "server gaps > 1 s (total)",
+        sum(sample["gaps_gt_1s"] for sample in samples),
+        f"{len(samples)} sessions",
+    )
+    send_max = [sample["tx_max_send"] for sample in samples]
+    section.add(
+        "server tx max ms p50",
+        f"{percentile(send_max, 0.5):.1f} ms" if send_max else None,
+        f"n={len(send_max)}",
+    )
+    section.add(
+        "server tx max ms max",
+        f"{max(send_max):.1f} ms" if send_max else None,
+        f"n={len(send_max)}",
+    )
+    section.add(
+        "server slow sends (>100 ms, total)",
+        sum(sample["tx_slow"] for sample in samples),
+        f"{len(samples)} sessions",
+    )
+    section.add(
+        "server audio sends failed (total)",
+        sum(sample["tx_failed"] for sample in samples),
+        f"{len(samples)} sessions",
+    )
 
     nginx_sessions: list[float] = []
     ws_lines: list[str] = []

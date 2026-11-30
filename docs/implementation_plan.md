@@ -498,16 +498,33 @@ and do not belong in this delivery:
 | **V1 — voice interaction** | fuzzy cancel phrases, a 500 vs 800 ms endpointer A/B, TTS chunk tuning (the first chunk is cut at 12 characters), a first-audio budget | each needs a labelled soak of its own; four `cancel phrase heard` events cannot validate a matcher. |
 | **L1 — language** | per-turn language detection first, then the sticky-first-turn fix; `de`/`pt-BR` wake models later | three of the soak's user complaints end here, but nothing else depends on it. |
 
-**STATUS — 2026-11-29, implemented; verification pending.** O1a is in the tree: the server emits
-`voice session closed (code=…, session=…)` and a cumulative `voice session stats` line every 5 minutes and at
-close; the satellite emits an unconditional once-a-minute status line plus an extended session-end line with
-`code`, `link`, RSSI, queue depth and send timings; nginx logs one timed `rt=` line per `/ws` request through a
-read-only mount in the soak overlay. The report consumes all of it, uses one loss predicate for
-`losses (predicate)`/`uplink queue at loss`/acceptance (`(none)` and `close frame code=1006` count), and
-excludes the deliberate `make soak-forced-close` window. F1 raises the audio budget to 1000 ms, keeps text at
-1 s, bounds `network_timeout_ms` at 2 s, enables TCP keepalive and separate TX/RX locks, and sets
-`CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520`. Tests and the firmware build pass; the 2–4 h instrumentation smoke
-and the 24 h soak are still to run, so **the loss rate is the open number**, not the implementation.
+**STATUS — 2026-11-30, shipped; PARTIAL on the acceptance.** O1a is in the tree and in the capture:
+the server emits `voice session closed (code=…, session=…)` and a cumulative `voice session stats` line
+every 5 minutes and at close; the satellite emits an unconditional once-a-minute status line plus an
+extended session-end line with `code`, `link`, RSSI, queue depth and send timings; nginx logs one timed
+`rt=` line per `/ws` request through a read-only mount in the soak overlay. The report segments server
+sessions by `voice session open` (the satellite reuses one `session=`) and applies one loss predicate
+(`(none)`, `close frame`/`server close` outside 1000/1001/1012, `disconnected`, raw
+`transport_poll_write`) with a recorded forced-close window.
+
+**The 23.2 h soak (`20261129T182358Z`, firmware `v0.5.0-2-gf5915b2`) against the 93.8 h baseline:**
+
+| What | Baseline | O1a + F1 |
+|---|---|---|
+| losses | 520 in 93.8 h · 10.6/h | **7 in 23.2 h · 0.3/h** (−97 %) |
+| longest session | 1799 s (20 at 1798 s) | **19.9 h**, then 8340 s |
+| `>=1790 s` sessions | 23 | 3 |
+
+Per §7.5 that is **Partial**: above zero but well under 1 loss/hour, every loss backed by evidence. The
+evidence names a different cause from the original one: all seven ended with `queue=11/11` and a write
+that crossed the budget, while `device tx max ms p50` was **867 ms** with **305 sends over 100 ms** in a
+quantised plateau series (150/170/225/278/431/517/634/866 ms) — a TCP retransmission backoff on the Wi-Fi
+path at RSSI **−31 dBm**, not a slow server (server `tx_max_send_ms` ≤ 1.8 ms, zero receive gaps > 1 s).
+**Follow-up decision taken from that data:** the audio write budget went 1000 → **2000 ms**; the next soak
+measures whether the residual disappears, and the same diagnostics will say why if it does not. Two report
+defects found by using the capture were fixed on the way: server sessions were keyed by the satellite's
+single reused `session=` id, and `docker logs -f` ends when the container restarts, so
+`make soak-forced-close` now resumes the follower with `--since`.
 
 **NOTES:** this deliberately spends CPU on the host for every idle second. Measure it — if the wake gate is
 expensive, the *later* milestone is to move it to the XIAO (WakeNet10 now has released `wn10_de_halloesp` /

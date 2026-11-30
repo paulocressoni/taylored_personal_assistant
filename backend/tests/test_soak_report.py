@@ -695,3 +695,41 @@ def test_the_renamed_close_metric_has_no_numeric_delta() -> None:
 
     assert code == 0
     assert "6 -> 3" not in text
+
+
+def test_server_sessions_are_segmented_by_open_not_by_session_id() -> None:
+    # The satellite reuses ONE session id (`sat-<device>`) for every socket, so
+    # keying the server stats by `session=` collapsed a whole soak into a single
+    # entry — the 23 h run reported "server rx audio frames p50 [n=1]".
+    backend = [
+        '2026-01-01T00:00:01Z {"logger": "app.api.routes", "message": "voice session open (output_rate=16000, resampling=True)"}',
+        '2026-01-01T00:00:10Z {"logger": "app.voice.session", "message": "voice session stats: device=d session=sat-d rx_audio_frames=500 rx_audio_s=10.0 tx_audio_frames=10 tx_audio_s=1.0 tx_control_frames=2 turns=1 detections=1 rejected=0 keepalives=0 max_gap_s=0.10 gaps_gt_1s=0 tx_max_send_ms=1.0 tx_slow_sends=0 tx_audio_failed=0 duration_s=10.0"}',
+        '2026-01-01T00:00:11Z {"logger": "app.api.routes", "message": "voice session closed: client gone (code=1005, session=sat-d)"}',
+        '2026-01-01T00:01:01Z {"logger": "app.api.routes", "message": "voice session open (output_rate=16000, resampling=True)"}',
+        '2026-01-01T00:01:10Z {"logger": "app.voice.session", "message": "voice session stats: device=d session=sat-d rx_audio_frames=900 rx_audio_s=18.0 tx_audio_frames=20 tx_audio_s=2.0 tx_control_frames=4 turns=2 detections=2 rejected=1 keepalives=0 max_gap_s=0.20 gaps_gt_1s=0 tx_max_send_ms=2.0 tx_slow_sends=0 tx_audio_failed=0 duration_s=9.0"}',
+        '2026-01-01T00:01:11Z {"logger": "app.api.routes", "message": "voice session closed: client gone (code=1005, session=sat-d)"}',
+    ]
+
+    section, data = _sessions_from(None, backend)
+    rows = {label: value for label, value, _d in section.rows}
+
+    assert data["opens"] == 2
+    assert data["closes"] == 2
+    assert rows["server sessions opened"] == "2"
+    assert rows["server rx audio frames p50"] == "700"
+    assert rows["server rx audio frames p50"].startswith("700")
+
+
+def test_a_stats_line_after_its_close_stays_with_that_session() -> None:
+    # The session writes its stats in a `finally`, the route logs the close in
+    # its own — order can invert, and neither may split the group.
+    backend = [
+        '2026-01-01T00:00:01Z {"logger": "app.api.routes", "message": "voice session open (output_rate=16000, resampling=True)"}',
+        '2026-01-01T00:00:02Z {"logger": "app.api.routes", "message": "voice session closed: client gone (code=1005, session=sat-d)"}',
+        '2026-01-01T00:00:03Z {"logger": "app.voice.session", "message": "voice session stats: device=d session=sat-d rx_audio_frames=42 rx_audio_s=0.8 tx_audio_frames=1 tx_audio_s=0.1 tx_control_frames=1 turns=0 detections=0 rejected=0 keepalives=0 max_gap_s=n/a gaps_gt_1s=0 tx_max_send_ms=0.5 tx_slow_sends=0 tx_audio_failed=0 duration_s=2.0"}',
+    ]
+
+    _section, data = _sessions_from(None, backend)
+
+    assert data["opens"] == 1
+    assert data["closes"] == 1

@@ -606,3 +606,62 @@ def test_meta_forced_close_records_the_timestamp(tmp_path: Path) -> None:
     assert "forced_close_utc=2026-01-01T12:00:00Z" in (run / "META").read_text(
         encoding="utf-8"
     )
+
+
+def test_forced_close_records_then_restarts_and_resumes_the_follower(
+    tmp_path: Path,
+) -> None:
+    # `docker logs -f` ENDS when the container stops, so the previous recipe
+    # (record -> compose restart) left the rest of the soak uncaptured. The
+    # timed line must also be written BEFORE the restart: afterwards it would
+    # sit past the close and the report's [t, +120 s] window would miss it.
+    soak = tmp_path / "soak"
+    soak.mkdir()
+    run = _run_dir(soak)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "META").write_text("capture_started_utc=2026-01-01T00:00:00Z\n")
+    calls = tmp_path / "docker.calls"
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    stub = bin_dir / "docker"
+    stub.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {calls}
+case "$1" in
+    inspect) exit 0 ;;
+    restart) exit 0 ;;
+    logs) echo "2026-01-01T00:00:05.000000001Z {{\\"message\\": \\"Application startup complete.\\"}}"; sleep 60 ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "forced-close"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(soak),
+            "SOAK_DIR": str(soak),
+            "SOAK_REPO": str(soak),
+            "SOAK_RUN_ID": RUN,
+            "SOAK_FIRST_LINE_S": "5",
+        },
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    meta = (run / "META").read_text(encoding="utf-8")
+    assert "forced_close_utc=" in meta
+    logged = calls.read_text(encoding="utf-8")
+    assert "restart taylored-assistant-prod-backend-1" in logged
+    assert "--since" in logged and "logs -t -f" in logged
+    assert (run / "backend.pgid").exists()
+    # The follower is a live process holding the pipe open.
+    subprocess.run(
+        ["bash", "-c", f"kill -TERM -- -$(cat {run / 'backend.pgid'})"],
+        check=False,
+    )

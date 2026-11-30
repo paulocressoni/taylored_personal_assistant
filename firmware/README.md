@@ -215,9 +215,11 @@ The soak's 490 losses all came from a write poll that timed out after the
 write failure, so the fix has two halves: make a single transient stall much
 less likely to fail, and record enough to prove what happened when one does.
 
-- **Audio send budget:** 100 ms → **1000 ms**. A frame is 640 bytes; the uplink
-  ring holds 11 usable frames (~220 ms), so a 1 s block drops roughly 780 ms of
-  speech — deliberately cheaper than a reconnect. The text budget stays 1 s
+- **Audio send budget:** 100 ms → **2000 ms**. A frame is 640 bytes; the uplink
+  ring holds 11 usable frames (~220 ms), so a 2 s block drops up to ~1.8 s of
+  speech — deliberately cheaper than a reconnect. The first value tried was
+  1000 ms; the 23 h soak then showed every *surviving* stall at ≤ 984 ms and all
+  seven losses at the budget, so it was doubled. The text budget stays 1 s
   because the supervisor sends the keepalive from the same task that watches
   for reconnects.
 - **Library timeout:** `network_timeout_ms` 10000 → **2000**. In

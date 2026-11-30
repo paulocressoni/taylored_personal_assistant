@@ -188,12 +188,11 @@ soak-meta:
 
 # Records the moment, THEN restarts: the report excludes sessions and raw
 # transport lines ending within 120 s of it, so a successful run cannot fail
-# the acceptance on the deliberate disconnect. `restart` keeps the container
-# id, which is what `docker logs -f` is following.
+# the acceptance on the deliberate disconnect. `docker logs -f` ends when the
+# container stops, so the script also RESUMES the backend follower with
+# `--since` — without that the rest of the soak would be captured blind.
 soak-forced-close:
-	@bash $(BACKEND)/scripts/soak_collectors.sh meta forced-close
-	$(COMPOSE_SOAK) restart backend
-	@echo "forced close recorded; the capture keeps following the backend container"
+	@bash $(BACKEND)/scripts/soak_collectors.sh forced-close
 
 # SINCE is only needed for a server-only capture that has no META; the tool
 # otherwise reads capture_started_utc from META rather than trusting a retyped

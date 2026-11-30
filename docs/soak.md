@@ -77,8 +77,11 @@ tail -f backend.log | grep -E "wake word|turn (accepted|ignored)|session (open|c
 
 **6. Force one clean close, then stop it.** nginx writes its access line when a session
 **ends**, so a healthy F1 run with one long session would otherwise contribute no `rt=`
-row. `soak-forced-close` records `forced_close_utc` in `META` **before** restarting the
-backend, and the report excludes sessions and raw transport lines inside
+row. `soak-forced-close` does three things in this order: it records `forced_close_utc` in
+`META`, restarts the backend, and **resumes the backend follower with `--since`** —
+`docker logs -f` ends when the container stops, so without the third step the rest of the
+soak would be captured blind (the 23 h run's own backend collector died exactly here).
+The report excludes sessions and raw transport lines inside
 `[forced_close_utc, +120 s]` as `forced close (excluded)`. Verify the device line says
 `close frame code=1012`; if it does not, the recorded window still covers it.
 
