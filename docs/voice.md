@@ -580,9 +580,9 @@ what shows it:
   over 1 s.
 - RSSI p50 is **−31 dBm**, so this is not a weak-signal problem.
 - Every surviving stall was ≤ 984 ms and every loss was a write that crossed the
-  1 s budget, so the budget was **doubled to 2000 ms** (ring loss up to ~1.8 s
-  of speech against a full reconnect). That value is the open question the next
-  soak answers; the diagnostics are already in place to say whether it holds.
+  1 s budget, so **2000 ms is the recorded next step** — a one-line change that
+  still needs its own soak before it can be claimed. This capture validates the
+  1 s build only; the diagnostics are already in place to judge the next value.
 
 F1 also removed the 30-minute ceiling: `>=1790 s sessions` dropped from 23 to 3,
 and the longest session ran 19.9 hours. Latency improved for a different reason

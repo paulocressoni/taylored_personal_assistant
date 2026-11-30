@@ -520,10 +520,11 @@ evidence names a different cause from the original one: all seven ended with `qu
 that crossed the budget, while `device tx max ms p50` was **867 ms** with **305 sends over 100 ms** in a
 quantised plateau series (150/170/225/278/431/517/634/866 ms) — a TCP retransmission backoff on the Wi-Fi
 path at RSSI **−31 dBm**, not a slow server (server `tx_max_send_ms` ≤ 1.8 ms, zero receive gaps > 1 s).
-**Follow-up decision taken from that data:** the audio write budget went 1000 → **2000 ms**; the next soak
-measures whether the residual disappears, and the same diagnostics will say why if it does not. Two report
-defects found by using the capture were fixed on the way: server sessions were keyed by the satellite's
-single reused `session=` id, and `docker logs -f` ends when the container restarts, so
+**Follow-up decision taken from that data:** the audio write budget should go 1000 → **2000 ms** (a 2 s block
+drops at most ~1.8 s of speech against a full reconnect). The tree keeps **1000 ms**, because that is the value
+the capture measured; the change ships with its own soak, which will also report whether the residual
+disappears. Two report defects found by using the capture were fixed on the way: server sessions were keyed by
+the satellite's single reused `session=` id, and `docker logs -f` ends when the container restarts, so
 `make soak-forced-close` now resumes the follower with `--since`.
 
 **NOTES:** this deliberately spends CPU on the host for every idle second. Measure it — if the wake gate is

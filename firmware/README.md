@@ -215,13 +215,15 @@ The soak's 490 losses all came from a write poll that timed out after the
 write failure, so the fix has two halves: make a single transient stall much
 less likely to fail, and record enough to prove what happened when one does.
 
-- **Audio send budget:** 100 ms → **2000 ms**. A frame is 640 bytes; the uplink
-  ring holds 11 usable frames (~220 ms), so a 2 s block drops up to ~1.8 s of
-  speech — deliberately cheaper than a reconnect. The first value tried was
-  1000 ms; the 23 h soak then showed every *surviving* stall at ≤ 984 ms and all
-  seven losses at the budget, so it was doubled. The text budget stays 1 s
+- **Audio send budget:** 100 ms → **1000 ms**. A frame is 640 bytes; the uplink
+  ring holds 11 usable frames (~220 ms), so a 1 s block drops roughly 780 ms of
+  speech — deliberately cheaper than a reconnect. The text budget stays 1 s
   because the supervisor sends the keepalive from the same task that watches
-  for reconnects.
+  for reconnects. **Measured follow-up (not yet shipped):** the 23 h soak shows
+  every *surviving* stall at ≤ 984 ms and all seven losses at the budget, in a
+  plateau series (150/170/225/278/431/517/634/866 ms) that looks like a TCP
+  retransmission backoff — so 2000 ms is the candidate, and only a soak on that
+  value may claim it.
 - **Library timeout:** `network_timeout_ms` 10000 → **2000**. In
   `esp_websocket_client` 1.8.0 the PING/PONG handlers hold both locks while
   calling `esp_transport_ws_send_raw(..., network_timeout_ms)`, so 10 s there
