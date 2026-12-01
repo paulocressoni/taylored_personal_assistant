@@ -77,6 +77,8 @@ _SESSION_END = re.compile(
     r"(?: rx_text=(?P<rx_text>\d+))?"
     r"(?: tx_max_ms=(?P<tx_max>\d+))?"
     r"(?: tx_slow=(?P<tx_slow>\d+))?"
+    r"(?: tx_fail_ms=(?P<fail_ms>\d+|none))?"
+    r"(?: tx_fail_len=(?P<fail_len>-?\d+))?"
 )
 # The device's once-a-minute status line. Only emitted while a link is up, so
 # every capture that had a session at all carries at least one.
@@ -402,6 +404,10 @@ _TRANSPORT_LOSS_HOWS = frozenset(
     {"none", "tcp transport", "pong timeout", "handshake", "unknown"}
 )
 _CLEAN_CLOSE_CODES = frozenset({"1000", "1001", "1012"})
+# How close a failed write's duration must be to the send budget before it is
+# read as a timeout rather than a socket error. The budget is 2 s; a poll
+# timeout spends all of it, an error path returns sooner.
+_SEND_TIMEOUT_MS = 1900
 
 
 def _is_session_loss(how: str, code: str | None) -> bool:
@@ -471,6 +477,8 @@ def _device_session(match: re.Match[str]) -> dict[str, Any]:
         "tx_max": _int_or_none(match.group("tx_max")),
         "tx_slow": _int_or_none(match.group("tx_slow")),
         "tx_failed": _int_or_none(match.group("tx_failed")),
+        "fail_ms": _int_or_none(match.group("fail_ms")),
+        "fail_len": _int_or_none(match.group("fail_len")),
     }
 
 
@@ -755,6 +763,34 @@ def build_sessions(
         )
         section.add("device slow sends (>100 ms, total)", device_tx_slow)
         section.add("device audio sends failed (total)", device_tx_failed)
+
+        failing = [
+            session for session in device_sessions if session["fail_ms"] is not None
+        ]
+        if not failing:
+            # No failure is the good outcome, not missing data; a capture from a
+            # build without the field is the only case that reads as n/a.
+            if device_tx_failed == 0:
+                section.absent("device failing write", "no failed send")
+            else:
+                section.add("device failing write", None, "no duration recorded")
+        else:
+            last = failing[-1]
+            kind = (
+                "timeout"
+                if last["fail_ms"] is not None and last["fail_ms"] >= _SEND_TIMEOUT_MS
+                else "socket error"
+            )
+            section.add(
+                "device failing write",
+                f"{kind} after {last['fail_ms']} ms"
+                + (
+                    f" (returned {last['fail_len']} bytes)"
+                    if last["fail_len"] is not None
+                    else ""
+                ),
+                f"n={len(failing)}",
+            )
 
     samples = [
         session["stats"] for session in server_sessions if session["stats"] is not None

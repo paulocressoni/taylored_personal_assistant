@@ -428,6 +428,7 @@ different p50 on the same data.
 | Sessions | `device RSSI p50` | `session stats` / `session ended` | samples | every periodic line is a sample; this p50 is across sessions/lines, not time-weighted |
 | Sessions | `uplink queue at loss p50/max` | `session ended` matching the loss predicate | losses | never taken from a periodic line; the capacity is 11 usable frames |
 | Sessions | `device tx max ms p50/max`, `device slow sends`, `device audio sends failed` | both device lines | links | a session-end line supersedes the last periodic line for its `link=` |
+| Sessions | `device failing write` | `session ended … tx_fail_ms=… tx_fail_len=…` | failed sends | `timeout` when the failed write spent the budget (≥1900 ms of 2000), `socket error` when it returned sooner — the distinction decides whether the budget or the network is the lever |
 | Sessions | `nginx session p50/p90` | `"GET /ws/voice" … rt=` | closed sessions | `$request_time` is the whole upgraded-connection duration; no `rt=` means the old nginx format, which reports absent |
 | Sessions | `no close frame received` | `close frame` | losses | zero proves the peer never closed cleanly, so the teardown is local or on the path |
 | Sessions | `uplink frames failed` | `failed=1` | losses | the counter that increments while the transport is down |

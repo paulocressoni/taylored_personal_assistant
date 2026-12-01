@@ -733,3 +733,39 @@ def test_a_stats_line_after_its_close_stays_with_that_session() -> None:
 
     assert data["opens"] == 1
     assert data["closes"] == 1
+
+
+def test_the_failing_write_kind_separates_timeout_from_socket_error() -> None:
+    def line(fail_ms: str, fail_len: str) -> list[str]:
+        body = (
+            "I (1000) ws: session ended after 10 s (none) code=none link=1 "
+            "queue=11/11 tx_audio=10 tx_text=1 tx_audio_failed=1 rx_audio=0 rx_text=1 "
+            f"tx_max_ms=1345 tx_slow=2 tx_fail_ms={fail_ms} tx_fail_len={fail_len}"
+        )
+        return [body]
+
+    socket_error, _ = _sessions_from(line("1345", "0"))
+    timeout, _ = _sessions_from(line("2000", "0"))
+
+    rows = {label: value for label, value, _d in socket_error.rows}
+    assert (
+        rows["device failing write"] == "socket error after 1345 ms (returned 0 bytes)"
+    )
+    assert {l: v for l, v, _d in timeout.rows}["device failing write"] == (
+        "timeout after 2000 ms (returned 0 bytes)"
+    )
+
+
+def test_the_failing_write_row_is_absent_when_nothing_failed() -> None:
+    # A healthy session must say so rather than invent a duration.
+    line = (
+        "I (1000) ws: session ended after 10 s (close frame) code=1000 link=1 "
+        "queue=0/11 tx_audio=10 tx_text=1 tx_audio_failed=0 rx_audio=0 rx_text=1 "
+        "tx_max_ms=120 tx_slow=1 tx_fail_ms=none tx_fail_len=0"
+    )
+    satellite = [line]
+
+    section, _ = _sessions_from(satellite)
+    rows = {label: value for label, value, _d in section.rows}
+
+    assert rows["device failing write"].startswith("n/a (no failed send)")

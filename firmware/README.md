@@ -263,6 +263,18 @@ I (…) sat: session stats link=1 rssi=-63 queue=3/11 tx_audio=73500 tx_text=2  
 W (…) ws: session ended after 1470 s (none) code=none link=1 rssi=-63 queue=3/11     tx_audio=73500 tx_text=2 tx_audio_failed=0 rx_audio=6100 rx_text=40 tx_max_ms=120 tx_slow=1
 ```
 
+A failed write logs its own error line, and the session-end line keeps the last
+one:
+
+```text
+E (…) ws: audio send failed after 1345 ms (returned 0 of 640 bytes, connected=1, queue=11/11)
+```
+
+That duration is the whole point: a write that **timed out** spends the full
+budget (≈2000 ms), while a socket-level `poll_write` error returns sooner. The
+2 s capture recorded 1345 ms and 1127 ms for its two losses — below the budget —
+so the report calls those `socket error`, not `timeout`.
+
 The periodic line is emitted **only while a link is up**; the session-end line
 is authoritative for a loss. `code=none` is the transport's "no close frame"
 case, and `tx_max_ms`/`tx_slow` are measured even when the send failed — they

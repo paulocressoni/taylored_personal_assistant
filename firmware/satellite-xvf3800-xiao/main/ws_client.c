@@ -44,6 +44,11 @@ static uint32_t s_rx_audio_msgs;
 static uint32_t s_rx_text_msgs;
 static uint32_t s_tx_max_ms;
 static uint32_t s_tx_slow;
+/* How the LAST failed audio write failed. A write that times out spends the
+ * whole budget; a socket-level poll error comes back sooner. The 2 s capture
+ * could not tell the two apart after the fact, which is why this is kept. */
+static uint32_t s_tx_fail_ms;
+static int s_tx_fail_len;
 
 static const char *error_type_name(esp_websocket_error_type_t type) {
     switch (type) {
@@ -81,6 +86,7 @@ static void report_session_end(const char *how) {
     char rssi[12];
     char queue[24];
     char code[12];
+    char fail_ms[12];
     wifi_rssi_text(rssi, sizeof(rssi));
     satellite_uplink_text(queue, sizeof(queue));
     if (s_close_code < 0) {
@@ -88,13 +94,19 @@ static void report_session_end(const char *how) {
     } else {
         snprintf(code, sizeof(code), "%d", s_close_code);
     }
+    if (s_tx_fail_ms == 0) {
+        snprintf(fail_ms, sizeof(fail_ms), "none");
+    } else {
+        snprintf(fail_ms, sizeof(fail_ms), "%u", (unsigned)s_tx_fail_ms);
+    }
     ESP_LOGW(TAG,
              "session ended after %lld s (%s) code=%s link=%u rssi=%s queue=%s "
              "tx_audio=%u tx_text=%u tx_audio_failed=%u rx_audio=%u rx_text=%u "
-             "tx_max_ms=%u tx_slow=%u",
+             "tx_max_ms=%u tx_slow=%u tx_fail_ms=%s tx_fail_len=%d",
              lived_s, how, code, (unsigned)s_link, rssi, queue, (unsigned)s_tx_audio_frames,
              (unsigned)s_tx_text_frames, (unsigned)s_tx_audio_failed, (unsigned)s_rx_audio_msgs,
-             (unsigned)s_rx_text_msgs, (unsigned)s_tx_max_ms, (unsigned)s_tx_slow);
+             (unsigned)s_rx_text_msgs, (unsigned)s_tx_max_ms, (unsigned)s_tx_slow, fail_ms,
+             s_tx_fail_len);
 }
 
 void ws_session_stats(ws_session_stats_t *out) {
@@ -242,6 +254,8 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             s_rx_text_msgs = 0;
             s_tx_max_ms = 0;
             s_tx_slow = 0;
+            s_tx_fail_ms = 0;
+            s_tx_fail_len = 0;
             satellite_on_ws_connected();
             send_start_frame(client);
             break;
@@ -440,8 +454,9 @@ bool ws_send_audio(const int16_t *samples, size_t count) {
          * crossed the budget. Holding tx_lock this long is safe: a PING that
          * cannot take it is skipped ("Could not lock ... for PING"), not fatal,
          * and the PONG watchdog (120 s) still ends a genuinely dead link. */
-        sent = esp_websocket_client_send_bin(s_client, (const char *)samples, bytes,
-                                             pdMS_TO_TICKS(2000)) == bytes;
+        const int written = esp_websocket_client_send_bin(s_client, (const char *)samples, bytes,
+                                                          pdMS_TO_TICKS(2000));
+        sent = written == bytes;
         /* Measured even when the send failed: the duration is exactly what the
          * next budget decision needs, and the library aborts the socket on a
          * transport error, so this is the last chance to record it. */
@@ -456,6 +471,18 @@ bool ws_send_audio(const int16_t *samples, size_t count) {
             s_tx_audio_frames++;
         } else {
             s_tx_audio_failed++;
+            s_tx_fail_ms = elapsed_ms;
+            s_tx_fail_len = written;
+            /* The one datum the 2 s capture could not recover: whether this was
+             * our timeout (elapsed == the whole budget) or a poll error that
+             * came back sooner. Both abort the socket, so log it here. */
+            char failed_queue[24];
+            satellite_uplink_text(failed_queue, sizeof(failed_queue));
+            ESP_LOGE(TAG,
+                     "audio send failed after %u ms (returned %d of %d bytes, "
+                     "connected=%d, queue=%s)",
+                     (unsigned)elapsed_ms, written, bytes,
+                     (int)esp_websocket_client_is_connected(s_client), failed_queue);
         }
     }
     xSemaphoreGive(s_lock);

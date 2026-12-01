@@ -18,7 +18,7 @@ I (2002) leds: state -> 2
 I (3000) sat: capture errors=0 (stack free 5980 bytes)
 I (4000) sat: heartbeat: online ready
 I (4000) sat: session stats link=1 rssi=-64 queue=0/11 tx_audio=50 tx_text=1 tx_audio_failed=0 rx_audio=0 rx_text=0 tx_max_ms=20 tx_slow=0 overflow=0 shortfalls=0
-I (1000000) sat: session stats link=3 rssi=-69 queue=1/11 tx_audio=50000 tx_text=10 tx_audio_failed=0 rx_audio=1 rx_text=0 tx_max_ms=120 tx_slow=1 overflow=0 shortfalls=0
+I (1000000) sat: session stats link=3 rssi=-69 queue=1/11 tx_audio=50000 tx_text=10 tx_audio_failed=0 rx_audio=1 rx_text=0 tx_max_ms=120 tx_slow=1 tx_fail_ms=120 tx_fail_len=0 overflow=0 shortfalls=0
 I (5000) sat: heard: what is the capital of France?
 I (5200) sat: heard: Wie viele Bänder hat das Orchester?
 I (5001) leds: state -> 3
@@ -27,7 +27,7 @@ I (6001) leds: state -> 4
 E (7100) transport_ws: Error transport_poll_write
 E (7101) websocket_client: esp_transport_write() returned 0, transport_error=ESP_OK
 W (7102) ws: error: none
-W (7103) ws: session ended after 5 s (none) code=none link=1 rssi=-63 queue=3/11 tx_audio=120 tx_text=2 tx_audio_failed=1 rx_audio=0 rx_text=0 tx_max_ms=1000 tx_slow=1
+W (7103) ws: session ended after 5 s (none) code=none link=1 rssi=-63 queue=3/11 tx_audio=120 tx_text=2 tx_audio_failed=1 rx_audio=0 rx_text=0 tx_max_ms=1000 tx_slow=1 tx_fail_ms=1000 tx_fail_len=0
 W (7104) sat: session lost
 I (7105) leds: state -> 1
 I (7106) sat: uplink sent=49 failed=1
