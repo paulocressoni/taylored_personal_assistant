@@ -498,35 +498,33 @@ and do not belong in this delivery:
 | **V1 — voice interaction** | fuzzy cancel phrases, a 500 vs 800 ms endpointer A/B, TTS chunk tuning (the first chunk is cut at 12 characters), a first-audio budget | each needs a labelled soak of its own; four `cancel phrase heard` events cannot validate a matcher. |
 | **L1 — language** | per-turn language detection first, then the sticky-first-turn fix; `de`/`pt-BR` wake models later | three of the soak's user complaints end here, but nothing else depends on it. |
 
-**STATUS — 2026-11-30, shipped; PARTIAL on the acceptance.** O1a is in the tree and in the capture:
-the server emits `voice session closed (code=…, session=…)` and a cumulative `voice session stats` line
-every 5 minutes and at close; the satellite emits an unconditional once-a-minute status line plus an
-extended session-end line with `code`, `link`, RSSI, queue depth and send timings; nginx logs one timed
-`rt=` line per `/ws` request through a read-only mount in the soak overlay. The report segments server
-sessions by `voice session open` (the satellite reuses one `session=`) and applies one loss predicate
-(`(none)`, `close frame`/`server close` outside 1000/1001/1012, `disconnected`, raw
-`transport_poll_write`) with a recorded forced-close window.
+**STATUS — 2026-12-01, shipped; PARTIAL on the acceptance, residual cause identified.** O1a is in the tree
+and in both captures: the server emits `voice session closed (code=…, session=…)` and a cumulative
+`voice session stats` line every 5 minutes and at close; the satellite emits an unconditional once-a-minute
+status line plus an extended session-end line with `code`, `link`, RSSI, queue depth and send timings; nginx
+logs one timed `rt=` line per `/ws` request through a read-only mount in the soak overlay. The report segments
+server sessions by `voice session open` (the satellite reuses one `session=`) and applies one loss predicate
+(`(none)`, `close frame`/`server close` outside 1000/1001/1012, `disconnected`, raw `transport_poll_write`)
+with a recorded forced-close window.
 
-**The 23.2 h soak (`20261129T182358Z`, firmware `v0.5.0-2-gf5915b2`) against the 93.8 h baseline:**
+**Two captures, both in the repo's own tooling:**
 
-| What | Baseline | O1a + F1 |
-|---|---|---|
-| losses | 520 in 93.8 h · 10.6/h | **7 in 23.2 h · 0.3/h** (−97 %) |
-| longest session | 1799 s (20 at 1798 s) | **19.9 h**, then 8340 s |
-| `>=1790 s` sessions | 23 | 3 |
+| What | baseline (93.8 h) | F1 @ 1 s (23.2 h) | F1 @ 2 s (25.5 h) |
+|---|---|---|---|
+| losses | 520 · 10.6/h | 7 · 0.3/h | **2 · 0.08/h** |
+| longest session | 1799 s (20 at 1798 s) | 19.9 h | **24.3 h** |
 
-Per §7.5 that is **Partial**: above zero but well under 1 loss/hour, every loss backed by evidence. The
-evidence names a different cause from the original one: all seven ended with `queue=11/11` and a write
-that crossed the budget, while `device tx max ms p50` was **867 ms** with **305 sends over 100 ms** in a
-quantised plateau series (150/170/225/278/431/517/634/866 ms) — a TCP retransmission backoff on the Wi-Fi
-path at RSSI **−31 dBm**, not a slow server (server `tx_max_send_ms` ≤ 1.8 ms, zero receive gaps > 1 s).
-**Follow-up decision taken from that data:** the audio write budget went 1000 → **2000 ms** (a 2 s block drops
-at most ~1.8 s of speech against a full reconnect; holding `tx_lock` that long only makes the library *skip* a
-PING, its PONG watchdog is 120 s). The 2 s build is flashed and awaiting its own capture — that soak decides
-between Pass (0 losses) and a remaining cause on the Wi-Fi path. Two report defects found by using the capture
-were fixed on the way: server sessions were keyed by the satellite's single reused `session=` id, and
-`docker logs -f` ends when the container restarts, so `make soak-forced-close` now resumes the follower with
-`--since`.
+Per §7.5 this is still **Partial** — above zero — but the residual is no longer the failure this milestone set
+out to fix. The 2 s budget demonstrably carries stalls the 1 s build could not: the surviving session's first
+write above 1 s came at 73 min, and it then ran **23.1 h more**. The two remaining losses recorded a slowest
+write of **1345 ms and 1127 ms**, i.e. **below** the 2 s budget, so they are a transport `poll_write` **error**
+(`errno=0`, `transport_error=ESP_OK`), not a timeout — raising the budget again would not have prevented them.
+Both fell inside a 75 s cluster in the first 1.2 h and both were **idle**, so no turn was lost; the next 24.3 h
+were clean. **Follow-up:** log the failing send's elapsed time and the poll result to separate timeout from
+error, and inspect the access point — the cluster-then-clean pattern points at the Wi-Fi path, not the
+assistant. Two report defects found by using the captures were fixed on the way: server sessions were keyed by
+the satellite's single reused `session=` id, and `docker logs -f` ends when the container restarts, so
+`make soak-forced-close` now resumes the follower with `--since`.
 
 **NOTES:** this deliberately spends CPU on the host for every idle second. Measure it — if the wake gate is
 expensive, the *later* milestone is to move it to the XIAO (WakeNet10 now has released `wn10_de_halloesp` /

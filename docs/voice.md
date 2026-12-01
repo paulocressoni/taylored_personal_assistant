@@ -552,43 +552,38 @@ Read it this way:
 
 ### Transport stability after O1a + F1
 
-The 47-hour baseline lost **520 sessions in 93.8 h (10.6/h)**, every one a
-`transport_poll_write` after the 100 ms write budget, with a hard ceiling at
-**1798 s**. The 23.2 h re-run on `v0.5.0-2-gf5915b2` (firmware with the O1a
-diagnostics and the F1 transport changes, capture `20261129T182358Z`, report
-numbers in [`soak.md`](soak.md)):
+Two captures on the satellite, both `scripts/soak_report.py` output. The
+**baseline** is the 93.8 h run on `v0.4.0-25-g9adf84f` with the old 100 ms send
+budget. **F1-1 s** is the 23.2 h run on the O1a diagnostics + the first
+hardening set. **F1-2 s** is the 25.5 h confirming run with the audio budget
+doubled.
 
-| What | Baseline | O1a + F1 |
-|---|---|---|
-| losses | 520 in 93.8 h · **10.6/h** | **7 in 23.2 h · 0.3/h** (−97 %) |
-| longest session | 1799 s (20 sessions at 1798 s) | **19.9 h** (71 712 s), then 8340 s |
-| `>=1790 s` sessions | 23 | 3, none at 1798 s |
-| close codes | `(none)` ×520 | `code=none` ×7, `code=1012` ×1 (the forced close) |
-| ASGI exceptions | 521 | 0 |
+| What | baseline (93.8 h) | F1-1 s (23.2 h) | F1-2 s (25.5 h) |
+|---|---|---|---|
+| losses | 520 · **10.6/h** | 7 · 0.3/h | **2 · 0.08/h** |
+| sessions | 520 | 8 | **3** |
+| longest session | 1799 s (20 at 1798 s) | 19.9 h | **24.3 h**, ended by the deliberate close |
+| close codes | `(none)` ×520 | `none` ×7, `1012` ×1 | `none` ×2, `1012` ×1 |
+| ASGI exceptions | 521 | 0 | 0 |
+| `device tx max ms` p50 | — (no counter) | 867 ms | **1 262 ms** |
 
-The remaining seven are **a different failure**, and the new instrumentation is
-what shows it:
+The 2 s budget is what produced the 24.3 h session: **its first write above
+1 s happened 73 minutes in, and the session then ran 23.1 more hours** — every
+one of those stalls would have ended a 1 s build. Across the two F1 captures the
+stall *rate* barely moved (10.1–27.9 slow sends/h); only the ceiling did.
 
-- `uplink queue at loss` is **11/11 on all seven** — the ring was already full,
-  which is the expected consequence of a write that blocks longer than the
-  ring's ~220 ms, not an independent cause.
-- `device tx max ms p50` is **867 ms** across eight sessions, with **305 sends
-  over 100 ms** and **0 failed sends** — stalls of 150, 170, 225, 278, 431, 517,
-  634 and 866 ms. That quantisation is the signature of a **TCP retransmission
-  backoff on the Wi-Fi path**, not of a slow server: the server's own
-  `tx_max_send_ms` never exceeded **1.8 ms** and it recorded **0** receive gaps
-  over 1 s.
-- RSSI p50 is **−31 dBm**, so this is not a weak-signal problem.
-- Every surviving stall was ≤ 984 ms and every loss was a write that crossed the
-  1 s budget, so the budget was **doubled to 2000 ms** and the tree carries that
-  value. This capture validates the **1 s** build only; the 2 s build is waiting
-  for the confirming soak, and the same diagnostics will show whether the
-  residual disappears or whether the remaining cause is the Wi-Fi path itself.
+**The two remaining losses are a different failure, and not a timeout.** Their
+sessions' slowest audio write was **1345 ms** and **1127 ms** — both below the
+2 s budget, and a write that had timed out would have recorded ≈2000 ms. The
+transport's `poll_write` returned ≤ 0 on its own (`errno=0`,
+`transport_error=ESP_OK`), which aborts the socket by library design. Both
+happened within 75 s of each other, in the first 1.2 h, at RSSI −29 dBm, and
+**while idle**: no turn was lost, and the following 24.3 h had none.
 
-F1 also removed the 30-minute ceiling: `>=1790 s sessions` dropped from 23 to 3,
-and the longest session ran 19.9 hours. Latency improved for a different reason
-(the routing collapse in the same release): `first_audio_ms` p50 went from
-**3.39 s to 2.06 s** and `graph_ttft_ms` p50 from **2.05 s to 0.77 s**.
+So the budget is no longer the lever. If the residual matters, the next step is
+to tell a poll *timeout* from a poll *error* (log the failing send's elapsed time
+and the poll result), then look at the access point — the cluster pattern and the
+540 s–24 h clean stretches afterwards point at the network, not the assistant.
 
 ### Reading the log
 
