@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/paulocressoni/taylored_personal_assistant/compare/v0.5.0...v0.6.0) (2026-12-02)
+
+
+### Features
+
+* **graph:** collapse routing into one tool-using assistant ([#58](https://github.com/paulocressoni/taylored_personal_assistant/issues/58)) ([81cc23b](https://github.com/paulocressoni/taylored_personal_assistant/commit/81cc23bd3c10e63dce07baab1d862aa5014ffb8e))
+* **voice:** instrument voice sessions and harden the satellite transport ([#60](https://github.com/paulocressoni/taylored_personal_assistant/issues/60)) ([5ec383e](https://github.com/paulocressoni/taylored_personal_assistant/commit/5ec383ed8e68bef356d822ed037a446e54737582))
+
 ## [0.5.0](https://github.com/paulocressoni/taylored_personal_assistant/compare/v0.4.0...v0.5.0) (2026-11-13)
 
 
