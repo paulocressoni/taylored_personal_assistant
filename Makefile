@@ -17,7 +17,7 @@ MSG ?=
 APP_VERSION := $(shell sed -n 's/.*__version__ = "\(.*\)".*/\1/p' backend/app/_version.py)
 export APP_VERSION
 
-.PHONY: config cli test lint types dev-local dev-up dev-up-light dev-down dev-logs dev-ps prod-pull prod-up prod-down prod-logs prod-ps soak-up soak-preflight soak-stop soak-down soak-status soak-runs soak-meta soak-report
+.PHONY: config cli test lint types dev-local dev-up dev-up-light dev-down dev-logs dev-ps prod-pull prod-up prod-down prod-logs prod-ps soak-up soak-preflight soak-stop soak-down soak-status soak-runs soak-meta soak-report soak-forced-close
 
 config:
 	cd $(BACKEND) && ENV=$(ENV) uv run python -m app.core.cli
@@ -109,6 +109,12 @@ export RUN
 SOAK_RUN_DIR := $(SOAK_DIR)/$(RUN)
 SOAK_IMAGE := taylored-assistant-backend:soak-local
 SOAK_BACKEND := taylored-assistant-prod-backend-1
+# Soak #2 runs a new firmware build by definition, so compare must accept the
+# version change. Set ALLOW_FIRMWARE_CHANGE=1 when diffing against the
+# pre-F1 baseline. FORCED_CLOSE_AT normally comes from META (see
+# soak-forced-close); set it only to override the recorded timestamp.
+ALLOW_FIRMWARE_CHANGE ?=
+FORCED_CLOSE_AT ?=
 COMPOSE_SOAK := docker compose -p taylored-assistant-prod \
   -f $(COMPOSE_DIR)/docker-compose.base.yml \
   -f $(COMPOSE_DIR)/docker-compose.prod.yml \
@@ -127,6 +133,9 @@ soak-preflight:
 soak-up: soak-preflight
 	$(COMPOSE_SOAK) build backend
 	$(COMPOSE_SOAK) --profile observability up -d --no-build --wait
+	@# nginx reads the mounted config only at start, and compose does not see a
+	@# file-only change: restart it so the previous soak's format cannot persist.
+	$(COMPOSE_SOAK) restart frontend
 	@$(MAKE) --no-print-directory soak-meta
 	@bash $(BACKEND)/scripts/soak_collectors.sh start
 	@echo ""
@@ -177,6 +186,14 @@ soak-meta:
 	@bash $(BACKEND)/scripts/soak_collectors.sh meta
 	@echo "META written to $(SOAK_RUN_DIR)/META"
 
+# Records the moment, THEN restarts: the report excludes sessions and raw
+# transport lines ending within 120 s of it, so a successful run cannot fail
+# the acceptance on the deliberate disconnect. `docker logs -f` ends when the
+# container stops, so the script also RESUMES the backend follower with
+# `--since` — without that the rest of the soak would be captured blind.
+soak-forced-close:
+	@bash $(BACKEND)/scripts/soak_collectors.sh forced-close
+
 # SINCE is only needed for a server-only capture that has no META; the tool
 # otherwise reads capture_started_utc from META rather than trusting a retyped
 # timestamp.
@@ -190,7 +207,9 @@ soak-report:
 	    exit 1; }
 	cd $(BACKEND) && uv run python scripts/soak_report.py --dir $(SOAK_RUN_DIR) \
 	  $(if $(UNTIL),--until "$(UNTIL)",) $(if $(SINCE),--since "$(SINCE)",) \
-	  $(if $(COMPARE),--compare "$(COMPARE)",)
+	  $(if $(COMPARE),--compare "$(COMPARE)",) \
+	  $(if $(ALLOW_FIRMWARE_CHANGE),--allow-firmware-change,) \
+	  $(if $(FORCED_CLOSE_AT),--forced-close-at "$(FORCED_CLOSE_AT)",)
 
 # ============================ PROD ============================
 # Runs the CI-published GHCR images pinned to :$(APP_VERSION) — nothing is

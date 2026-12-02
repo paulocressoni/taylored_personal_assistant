@@ -320,6 +320,33 @@ Two habits pay for themselves immediately:
 - **`fullclean` when a change seems ignored.** CMake dependency tracking is good but not psychic;
   a renamed header or a changed `sdkconfig` can leave stale objects.
 
+### Transport settings an existing checkout must apply
+
+`sdkconfig.defaults` is only the template for a **fresh** checkout; it does not
+rewrite an existing `sdkconfig`, which holds the Wi-Fi credentials and API key.
+The transport hardening behind O1a/F1 needs three symbols that a fresh build
+picks up automatically:
+
+```text
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y
+CONFIG_ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS=2000
+```
+
+On an existing board, set them with `idf.py menuconfig` (or edit `sdkconfig`),
+then verify **before** building — a miss means the image does not contain the
+hardening:
+
+```bash
+grep -E 'CONFIG_(LWIP_TCP_SND_BUF_DEFAULT=11520|ESP_WS_CLIENT_SEPARATE_TX_LOCK=y|ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS=2000)' sdkconfig
+idf.py reconfigure && idf.py build
+```
+
+**Never delete `sdkconfig`** to apply a default: that also deletes the Wi-Fi
+credentials and the API key. `idf.py reconfigure` is what re-runs the config
+step after the file changes; `fullclean` is for stale build objects, not for
+configuration.
+
 ### Monitor keys
 
 | Key | Action |

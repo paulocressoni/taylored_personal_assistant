@@ -193,9 +193,11 @@ Two things the soak found that the ad-hoc tests could not:
   buffer.
 - **Sessions die silently and often.** 185 sessions in 19.7 h, about one every
   six minutes, with **zero Wi-Fi drops** logged: the radio never disassociated.
-  Every loss is a stalled send (`transport_poll_write` after
-  `network_timeout_ms`) with **no CLOSE frame from the server**, so the TCP flow
-  stopped being forwarded rather than being closed politely. Session lifetimes
+  Every loss is a stalled send (`transport_poll_write` after the **100 ms**
+  budget passed to `esp_websocket_client_send_bin`) with **no CLOSE frame from
+  the server**, so the TCP flow stopped being forwarded rather than being
+  closed politely. The library treats any write failure as fatal, which is
+  why one stalled poll ended the whole session. Session lifetimes
   ranged from 3 s to 1799 s with a hard ceiling at 30 minutes across two
   independent datasets. Recovery costs about 1.2 s and always succeeded, so this
   is a property of the network path, not of the firmware.
@@ -204,3 +206,76 @@ End-to-end latency, first audio, is about 4.5 s on this hardware: ~0.27 s
 transcribe, ~2.5–2.8 s to the graph's first token, ~1.0–1.7 s to the first TTS
 byte. `docs/voice.md` carries the budget and the measurement tool; the firmware
 is not the bottleneck.
+
+
+## Transport hardening and session diagnostics (O1a/F1)
+
+The soak's 490 losses all came from a write poll that timed out after the
+100 ms budget in `ws_send_audio()`. The client library aborts the socket on any
+write failure, so the fix has two halves: make a single transient stall much
+less likely to fail, and record enough to prove what happened when one does.
+
+- **Audio send budget:** 100 ms → **2000 ms**. A frame is 640 bytes; the uplink
+  ring holds 11 usable frames (~220 ms), so a 2 s block drops up to ~1.8 s of
+  speech — deliberately cheaper than a reconnect. The 23 h soak on the earlier
+  **1 s** value measured every *surviving* stall at ≤ 984 ms and all seven
+  losses at the budget, in a plateau series (150/170/225/278/431/517/634/866 ms)
+  that is a TCP retransmission backoff, which is why it was doubled. Holding
+  `tx_lock` that long is safe: the library *skips* a PING it cannot lock
+  (`Could not lock … for PING`) and its PONG watchdog is 120 s. The text budget
+  stays 1 s because the supervisor sends the keepalive from the same task that
+  watches for reconnects.
+- **Library timeout:** `network_timeout_ms` 10000 → **2000**. In
+  `esp_websocket_client` 1.8.0 the PING/PONG handlers hold both locks while
+  calling `esp_transport_ws_send_raw(..., network_timeout_ms)`, so 10 s there
+  could block inbound dispatch for 10 s. It also bounds TCP connect and the
+  handshake; if the logs show `esp_transport_connect() failed` or
+  `handshake failed`, raise it to 3000 ms.
+- **TCP keepalive:** idle 20 s, interval 5 s, count 3. WS pings already run every
+  10 s; TCP keepalive probes a silently dead path and keeps middlebox state
+  fresh. It does **not** reset the server's application idle timer — only the
+  satellite's `{"type":"keepalive"}` does.
+- **Bigger lwIP send buffer:** `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520`
+  (default 5760 ≈ 180 ms of audio; 11520 ≈ 360 ms).
+- **Separate TX/RX locks:** `CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y` with a
+  2000 ms lock timeout, so a blocked uplink no longer holds up inbound answer
+  dispatch.
+- **Pinned client:** `espressif/esp_websocket_client: "1.8.0"` because the
+  Kconfig symbols and lock behaviour above are version-specific.
+
+`make soak-up` reads the working-tree nginx config (mounted over the released
+frontend image), but `sdkconfig.defaults` only seeds a **fresh** checkout. On an
+existing board, apply the three symbols with `idf.py menuconfig` (or edit
+`sdkconfig`), then:
+
+```bash
+grep -E 'CONFIG_(LWIP_TCP_SND_BUF_DEFAULT=11520|ESP_WS_CLIENT_SEPARATE_TX_LOCK=y|ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS=2000)' sdkconfig
+idf.py reconfigure && idf.py build
+```
+
+The grep is the gate: **never delete `sdkconfig`**, it holds the Wi-Fi
+credentials and API key. A miss means the image does not contain the hardening.
+
+Two lines now carry the diagnostics, and both use the same `link=N` join key:
+
+```text
+I (…) sat: session stats link=1 rssi=-63 queue=3/11 tx_audio=73500 tx_text=2     tx_audio_failed=0 rx_audio=6100 rx_text=40 tx_max_ms=120 tx_slow=1 overflow=0 shortfalls=0
+W (…) ws: session ended after 1470 s (none) code=none link=1 rssi=-63 queue=3/11     tx_audio=73500 tx_text=2 tx_audio_failed=0 rx_audio=6100 rx_text=40 tx_max_ms=120 tx_slow=1
+```
+
+A failed write logs its own error line, and the session-end line keeps the last
+one:
+
+```text
+E (…) ws: audio send failed after 1345 ms (returned 0 of 640 bytes, connected=1, queue=11/11)
+```
+
+That duration is the whole point: a write that **timed out** spends the full
+budget (≈2000 ms), while a socket-level `poll_write` error returns sooner. The
+2 s capture recorded 1345 ms and 1127 ms for its two losses — below the budget —
+so the report calls those `socket error`, not `timeout`.
+
+The periodic line is emitted **only while a link is up**; the session-end line
+is authoritative for a loss. `code=none` is the transport's "no close frame"
+case, and `tx_max_ms`/`tx_slow` are measured even when the send failed — they
+are what a later budget decision uses.

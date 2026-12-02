@@ -599,6 +599,45 @@ cmd_start() {
     [ "$satellite_failed" -eq 0 ] || return 1
 }
 
+cmd_forced_close() {
+    # One recipe for `make soak-forced-close`, in this order on purpose:
+    #
+    #   1. record the time — a timestamp taken after the restart would sit past
+    #      the close line, and the report's [t, +120 s] window would miss it;
+    #   2. restart the container under the collector;
+    #   3. resume the backend follower with `--since`, because `docker logs -f`
+    #      ENDS when the container stops and a bare `-f` would replay the whole
+    #      log from the container's beginning.
+    _require_run || return 1
+    local started
+    started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "forced_close_utc=$started" >> "$SOAK_RUN_DIR/META"
+
+    if ! docker inspect "$BACKEND_CONTAINER" >/dev/null 2>&1; then
+        echo "forced-close: no container named $BACKEND_CONTAINER — is the stack up?" >&2
+        return 1
+    fi
+    echo "  forced close recorded at $started; restarting $BACKEND_CONTAINER"
+    docker restart "$BACKEND_CONTAINER" >/dev/null || return 1
+
+    local pgid_file="$SOAK_RUN_DIR/backend.pgid" log
+    log="$(_log_path backend)"
+    if pgid="$(_running_pgid "$pgid_file")"; then
+        echo "  backend: the follower survived the restart (pgid $pgid)"
+        return 0
+    fi
+    _container_id "$BACKEND_CONTAINER" > "$SOAK_RUN_DIR/backend.container"
+    setsid nohup bash -c \
+        "docker logs -t -f --since '$started' '$BACKEND_CONTAINER' 2>&1 | sed -u '$REDACT' >> '$log'" \
+        >/dev/null 2>&1 &
+    echo "$!" > "$pgid_file"
+    echo "  backend: follower resumed from $started (pgid $(cat "$pgid_file"))"
+    if ! _wait_for "$log" 'Application startup complete|voice session open' "$SOAK_FIRST_LINE_S"; then
+        echo "  backend: no line within ${SOAK_FIRST_LINE_S}s — inspect $log" >&2
+        return 1
+    fi
+}
+
 cmd_stack_state() {
     # Print who owns the stack, for `make soak-down` to act on.
     printf '%s\n' "$(_stack_owner)"
@@ -723,6 +762,13 @@ cmd_runs() {
 cmd_meta() {
     _require_run || return 1
     local mode="${1:-write}" started="${2:-}"
+    if [ "$mode" = forced-close ]; then
+        # Written BEFORE the restart by `make soak-forced-close`: a timestamp
+        # taken afterwards would sit past the close line and the report's
+        # [t, +120 s] exclusion window would miss it.
+        echo "forced_close_utc=${started:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" >> "$SOAK_RUN_DIR/META"
+        return 0
+    fi
     if [ "$mode" != append ]; then
         # META describes one run and is written once, by `soak-up`, after the
         # stack is up. Rewriting it later would drop the facts `start` appended
@@ -794,8 +840,9 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
         stop) cmd_stop ;;
         status) cmd_status ;;
         meta) shift; cmd_meta "${1:-write}" "${2:-}" ;;
+        forced-close) cmd_forced_close ;;
         *)
-            echo "usage: $(basename "$0") {plan|runs|stack-state|preflight|start|stop|status|meta [append]}" >&2
+            echo "usage: $(basename "$0") {plan|runs|stack-state|preflight|start|stop|status|forced-close|meta [append|forced-close]}" >&2
             exit 2
             ;;
     esac

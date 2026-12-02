@@ -473,8 +473,89 @@ async def test_a_vanished_client_ends_the_session_without_a_traceback(
         for r in caplog.records
         if r.name == "app.api.routes" and "voice session closed:" in r.getMessage()
     ]
-    assert reasons == ["voice session closed: client gone"]
+    assert reasons == ["voice session closed: client gone (code=none, session=voice-1)"]
     assert socket.closed == [None]
+
+
+async def test_the_close_line_reports_the_asgi_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    socket = _vanished_peer([{"type": "websocket.disconnect", "code": 1006}])
+
+    with caplog.at_level(logging.INFO, logger="app.api.routes"):
+        await _serve_voice(socket, _providers(0.9))
+
+    reasons = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "app.api.routes" and "voice session closed:" in r.getMessage()
+    ]
+    assert reasons == ["voice session closed: client gone (code=1006, session=voice-1)"]
+
+
+async def test_a_send_failure_reports_its_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class SendFails(VanishedPeer):
+        async def send_json(self, frame: dict[str, Any]) -> None:
+            raise WebSocketDisconnect(code=1006)
+
+    socket = SendFails(
+        SimpleNamespace(graph=FakeGraph(), voice_providers=None, voice_slots=None),
+        [{"type": "websocket.receive", "text": json.dumps(START)}],
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.api.routes"):
+        await _serve_voice(socket, _providers(0.9))
+
+    reasons = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "app.api.routes" and "voice session closed:" in r.getMessage()
+    ]
+    assert reasons == ["voice session closed: client gone (code=1006, session=voice-1)"]
+
+
+async def test_exactly_one_close_line_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # session.py used to log its own "voice session closed" line, so a real
+    # capture counted every session twice in the Sessions section.
+    socket = _vanished_peer([{"type": "websocket.disconnect", "code": 1006}])
+
+    with caplog.at_level(logging.INFO):
+        await _serve_voice(socket, _providers(0.9))
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "voice session closed:" in r.getMessage()
+    ]
+    assert len(lines) == 1
+
+
+async def test_a_keepalive_frame_is_inert(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    socket = _vanished_peer(
+        [
+            {"type": "websocket.receive", "text": json.dumps({"type": "keepalive"})},
+            {"type": "websocket.disconnect", "code": 1000},
+        ]
+    )
+
+    with caplog.at_level(logging.INFO):
+        await _serve_voice(socket, _providers(0.9))
+
+    assert not [frame for frame in socket.sent if frame.get("type") == "transcript"]
+    stats = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "app.voice.session" and "voice session stats:" in r.getMessage()
+    ]
+    assert stats
+    assert "keepalives=1" in stats[0]
+    assert "turns=0" in stats[0]
 
 
 async def test_close_quietly_still_raises_an_unexpected_error() -> None:
@@ -503,7 +584,9 @@ async def test_an_idle_socket_names_the_idle_timeout(
         for r in caplog.records
         if r.name == "app.api.routes" and "voice session closed:" in r.getMessage()
     ]
-    assert reasons == ["voice session closed: idle timeout"]
+    assert reasons == [
+        "voice session closed: idle timeout (code=none, session=voice-1)"
+    ]
 
 
 async def test_closing_an_already_closed_socket_is_not_an_error() -> None:

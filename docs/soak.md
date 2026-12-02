@@ -9,6 +9,10 @@ This page is the procedure and the dictionary. The tool is
 [`backend/scripts/soak_report.py`](../backend/scripts/soak_report.py); the numbers it produces for the
 wake-word milestone are in [`voice.md`](voice.md#what-was-measured-and-what-was-not).
 
+Looking for one specific thing? [§9](#9-worked-examples) has copy-paste recipes with real output:
+a whole soak to a verdict, `ALLOW_FIRMWARE_CHANGE=1`, `make soak-forced-close`, `FORCED_CLOSE_AT`,
+reporting an older or still-running capture, and how to read a passing run.
+
 ## Start to finish
 
 One soak, from an idle machine to a report. Every command below is copy-pasteable; the outputs are
@@ -75,10 +79,18 @@ cd ~/wake-soak/20261113T091500Z
 tail -f backend.log | grep -E "wake word|turn (accepted|ignored)|session (open|closed)"
 ```
 
-**6. Stop it.** `soak-down` ends the capture *and* the stack it started, and records the window end.
-Use `soak-stop` instead if you want to keep talking to the assistant afterwards.
+**6. Force one clean close, then stop it.** nginx writes its access line when a session
+**ends**, so a healthy F1 run with one long session would otherwise contribute no `rt=`
+row. `soak-forced-close` does three things in this order: it records `forced_close_utc` in
+`META`, restarts the backend, and **resumes the backend follower with `--since`** —
+`docker logs -f` ends when the container stops, so without the third step the rest of the
+soak would be captured blind (the 23 h run's own backend collector died exactly here).
+The report excludes sessions and raw transport lines inside
+`[forced_close_utc, +120 s]` as `forced close (excluded)`. Verify the device line says
+`close frame code=1012`; if it does not, the recorded window still covers it.
 
 ```bash
+make soak-forced-close
 make soak-down
 #   backend: stopped (pgid 49129)
 #   frontend: stopped (pgid 49194)
@@ -122,12 +134,16 @@ written into it by `make soak-up`:
   20261112T170218Z/          <- one soak, named for its UTC start
     satellite-soak.log       the serial console: idf.py monitor in a pty
     backend.log              docker logs -t -f, with api_key= redacted
-    frontend.log             the same for nginx
+    frontend.log             the same for nginx, with one rt= line per closed session
     META                     what the run actually was
     report.json              written by soak_report.py
   20261109T185944Z/          <- the 47-hour soak, named for its clock anchor
   current                    a one-line pointer at the newest run
 ```
+
+The frontend is the **released** image; the soak overlay mounts the working-tree
+`frontend/nginx.conf` read-only and `soak-up` restarts the container so a file-only change is
+picked up. That is what makes the `rt=` lines below exist without rebuilding the SPA.
 
 The directory name is the label: a log path answers "which soak is this from" without opening
 anything, two captures can never overwrite, interleave with or append to one another, and
@@ -405,7 +421,19 @@ different p50 on the same data.
 | Section | Metric | Source line | Denominator | Why it matters |
 |---|---|---|---|---|
 | Sessions | `device sessions ended` | `session ended after N s` | — | the device's own count of socket lifetimes |
-| Sessions | `loss signature` | `transport_poll_write` | losses | one per loss means a single signature: a stalled write, not a protocol error |
+| Sessions | `loss signature` | `transport_poll_write` | sessions | **raw line** count, outside the forced-close window; diagnostic, not the acceptance unit |
+| Sessions | `losses (predicate)` | `session ended after …` | device sessions | a session end matching the loss predicate: `(none)`, `tcp transport`, `pong timeout`, `handshake`, `unknown`, `disconnected`, or `close frame`/`server close` with a code outside 1000/1001/1012 |
+| Sessions | `losses/hour (predicate)` | same | window hours | the reconnect rate in sessions/hour |
+| Sessions | `close codes` | `session ended … code=…` | sessions | device close code preferred; the server line may be absent after a forced backend restart |
+| Sessions | `forced close (excluded)` | `forced_close_utc` + `session ended` | — | sessions and raw lines the deliberate restart removed from the loss count |
+| Sessions | `server sessions closed (deduplicated)` | `voice session closed:` | same window | one per socket; `server sessions opened` may exceed it by one at the window end |
+| Sessions | `server rx audio frames p50`, `server max active gap p90`, `server gaps > 1 s (total)` | `voice session stats:` | sessions | last cumulative line per session; gaps are audio-only and counted while a turn is in flight |
+| Sessions | `server tx max ms p50/max`, `server slow sends`, `server audio sends failed` | `voice session stats:` | sessions | audio sends only; the last line per session wins |
+| Sessions | `device RSSI p50` | `session stats` / `session ended` | samples | every periodic line is a sample; this p50 is across sessions/lines, not time-weighted |
+| Sessions | `uplink queue at loss p50/max` | `session ended` matching the loss predicate | losses | never taken from a periodic line; the capacity is 11 usable frames |
+| Sessions | `device tx max ms p50/max`, `device slow sends`, `device audio sends failed` | both device lines | links | a session-end line supersedes the last periodic line for its `link=` |
+| Sessions | `device failing write` | `session ended … tx_fail_ms=… tx_fail_len=…` | failed sends | `timeout` when the failed write spent the budget (≥1900 ms of 2000), `socket error` when it returned sooner — the distinction decides whether the budget or the network is the lever |
+| Sessions | `nginx session p50/p90` | `"GET /ws/voice" … rt=` | closed sessions | `$request_time` is the whole upgraded-connection duration; no `rt=` means the old nginx format, which reports absent |
 | Sessions | `no close frame received` | `close frame` | losses | zero proves the peer never closed cleanly, so the teardown is local or on the path |
 | Sessions | `uplink frames failed` | `failed=1` | losses | the counter that increments while the transport is down |
 | Sessions | `p50` / `p90` / `max` | duration list | `n=` | p50 near 60 s means idle timeouts, not user behaviour |
@@ -437,6 +465,9 @@ different p50 on the same data.
    different moments. The comparison prints both lengths and warns that the counts below are totals,
    not rates. Two soaks of 2 h and 47 h are comparable in shape, not in totals — normalise before you
    conclude anything.
+5. **One deliberate exception:** a run that validates O1a + F1 together changes the firmware by
+   definition, so pass `ALLOW_FIRMWARE_CHANGE=1` (or `--allow-firmware-change`). It validates the
+   combination, not F1 alone; the per-label evidence is what separates the causes if losses remain.
 
 ## 8. Soak #2 wants labelled utterances
 
@@ -448,3 +479,196 @@ a known answer says whether it was right. Before the next soak, record on the de
 
 and keep them with the capture. That is what turns detections into precision and recall; without it
 the honest report stays "the gate rejects the room and accepts the phrase".
+
+## 9. Worked examples
+
+Copy-paste recipes with the outputs from real captures on this deployment. The
+run names are the ones in `~/wake-soak`; substitute your own.
+
+### 9.1 One soak, start to verdict
+
+```bash
+# 1. build this tree's backend, start the stack, attach all three collectors
+APP_VERSION=0.5.0 make soak-up
+#   META written to /home/mini/wake-soak/20261201T195052Z/META
+#     backend: collecting into …/backend.log (pgid 1152616)
+#     frontend: collecting into …/frontend.log (pgid 1152750)
+#     satellite: collecting /dev/serial/by-id/usb-… into …/satellite-soak.log (pgid 1152797)
+#     satellite: booted and connected
+#
+# "booted and connected" is the proof line. Without it the run is not a soak.
+
+# 2. …wait. Use it, say "Hey Jarvis" a few times, leave it running.
+
+# 3. one deliberate close, so nginx writes an rt= line for a session that ENDS
+make soak-forced-close
+#   forced close recorded at 2026-12-02T18:55:08Z; restarting taylored-assistant-prod-backend-1
+#   backend: follower resumed from 2026-12-02T18:55:08Z (pgid 1099215)
+
+# 4. end the capture
+make soak-stop
+#   backend: stopped (pgid 1099215)
+#   frontend: stopped (pgid 394741)
+#   satellite: stopped (pgid 394793)
+
+# 5. report it — no arguments, both bounds come from META
+make soak-report
+#   until: 2026-12-02T18:55:11+00:00 (from META capture_ended_utc)
+#   Soak report — window […] · schema v2
+#   …
+#   written  : /home/mini/wake-soak/20261201T195052Z/report.json
+```
+
+`make soak-forced-close` does three things **in this order**, and each matters:
+
+1. writes `forced_close_utc=<now>` into `META` — before the restart, because the
+   report excludes `[t, t + 120 s]` and a timestamp taken afterwards would sit
+   *past* the close line and miss it;
+2. restarts the backend container;
+3. **resumes the backend follower with `--since`** — `docker logs -f` ends when
+   the container stops, so without this the rest of the soak is captured blind.
+
+### 9.2 Comparing two captures (and the flag you will need)
+
+Every capture of a changed firmware needs the override, because the version
+string differs by definition. Without it the report still gets written, then
+refuses the comparison:
+
+```bash
+make soak-report COMPARE=$HOME/wake-soak/20261130T180620Z/report.json
+#   written  : /home/mini/wake-soak/20261201T195052Z/report.json
+#
+#   NOT COMPARABLE — the two captures differ in:
+#     firmware_version: 'v0.5.0-5-g9d9aeb0' -> 'v0.5.0-7-gffab138' (pass --allow-firmware-change to compare anyway)
+#   make: *** [Makefile:206: soak-report] Fehler 1
+```
+
+The exit status is 1 and the report itself was still written, so you can inspect
+it before deciding whether the two runs *should* be compared.
+
+Add the flag (the Make variable is the same one, upper-cased):
+
+```bash
+ALLOW_FIRMWARE_CHANGE=1 make soak-report COMPARE=$HOME/wake-soak/20261130T180620Z/report.json
+#   Comparison (previous -> current)
+#   window  : previous 25.5 h  |  current 23.1 h
+#   * Sessions/loss signature         2 transport_poll_write  ->  0 transport_poll_write
+#   * Sessions/losses (predicate)     2  ->  0
+#   * Sessions/device tx max ms max   1345 ms  ->  921 ms
+#   * Sessions/device failing write   —  ->  n/a (no failed send)
+```
+
+A `*` marks a row that moved; rows without one did not change. Direct invocation
+works the same way when you are not going through `make`:
+
+```bash
+cd backend && uv run python scripts/soak_report.py \
+  --dir ~/wake-soak/20261201T195052Z \
+  --compare ~/wake-soak/20261130T180620Z/report.json \
+  --allow-firmware-change
+```
+
+### 9.3 I forgot `make soak-forced-close`
+
+What is actually lost, in order of importance:
+
+- **The nginx `rt=` row for the last session.** nginx writes its access line when
+  the request ends; a session still open when the collectors stop never gets one.
+  Nothing can reconstruct it afterwards.
+- **The `forced close (excluded)` row.** Without `forced_close_utc` in `META` it
+  reads `n/a (0 matching lines)`.
+- **A loss count you cannot correct.** A *graceful* restart arrives at the device
+  as `close frame code=1012` and is not a loss anyway. A restart that is *not*
+  graceful (SIGKILL, container recreate, host reboot) arrives as `1006` or
+  `(none)` — a real entry in `losses (predicate)` that you cannot exclude.
+
+If you know when it happened, exclude the window instead of editing logs:
+
+```bash
+make soak-report FORCED_CLOSE_AT=2026-12-02T18:55:08Z
+#   Sessions
+#     forced close (excluded)   1 sessions, 0 raw lines
+```
+
+`FORCED_CLOSE_AT` is the override; the default comes from `forced_close_utc` in
+`META`, and a repeated key resolves **last-wins**, so re-running the target is
+harmless. On a capture that never recorded one, the same isolation works by
+hand — quote the timestamp of your restart.
+
+### 9.4 Report an older capture, or freeze a running one
+
+```bash
+make soak-runs                                  # every capture, newest first
+make soak-report RUN=20261129T182358Z           # the whole of an older run
+make soak-report UNTIL=2026-11-30T12:00:00Z     # only the first 17 h of a running capture
+```
+
+`RUN=` changes which directory every target reads; `UNTIL=` freezes the window
+end without stopping anything. Both are rarer than the plain `make soak-report`,
+which needs neither. On a capture that is **still running** `META` has no end
+yet, so the report falls back to the last timestamped line and says so:
+
+```text
+until: 2026-12-02T18:55:11+00:00 (from the last line in the capture)
+```
+
+That is a valid report of a partial window — `UNTIL=` is only needed to freeze a
+specific earlier moment, e.g. to reproduce a number quoted in a document.
+
+### 9.5 A capture with no satellite (`SOAK_SATELLITE=0`)
+
+Server-only runs have no device log to anchor the window on, so the start has to
+be stated — or taken from `META`, which `soak-up` wrote:
+
+```bash
+SOAK_SATELLITE=0 make soak-up
+make soak-report
+#   since: 2026-12-01T19:51:05+00:00 (from META capture_started_utc)
+#   anchor: none — no serial log, window starts at the --since bound
+```
+
+`SINCE` is only needed when `META` has no `capture_started_utc` (a capture
+started outside `soak-up`); then pass it yourself:
+
+```bash
+make soak-report SINCE=2026-12-01T19:51:05Z
+```
+
+Device rows read `n/a (no satellite log)` by design; the section is not counted
+as empty, so the exit code still means "the capture answered".
+
+### 9.6 Reading a passing run
+
+This is the 23.1 h capture that closed the O1a/F1 milestone, abridged:
+
+```text
+Sessions
+  device sessions ended                  1
+  close codes                            1012 ×1
+  loss signature                         0 transport_poll_write  [0 sessions]
+  losses (predicate)                     0  [0 sessions]
+  losses/hour (predicate)                0.0/h  [23.1 h]
+  forced close (excluded)                1 sessions, 0 raw lines
+  uplink queue at loss p50               n/a (0 matching lines)  [n=0]
+  device tx max ms p50                   921 ms  [n=1]
+  device slow sends (>100 ms, total)     194
+  device audio sends failed (total)      0
+  device failing write                   n/a (no failed send)
+  server tx max ms max                   1.9 ms  [n=1]
+  nginx session p50                      41527 s  [n=2]
+  max                                    83034 s  [n=1]
+```
+
+How to read it, row by row:
+
+| Row | Meaning here |
+|---|---|
+| `loss signature 0` | no raw `transport_poll_write` line at all — the raw count is what catches a device that died before writing its session-end line |
+| `losses (predicate) 0` | the same, in **sessions**: nothing matched the loss predicate |
+| `losses/hour 0.0/h` | zero over the 23.1 h window; the unit matters, see §6 |
+| `uplink queue at loss` | `n/a (0 matching lines)` means **no loss happened** — there is no queue sample to take, which is the pass outcome, not a missing log |
+| `device tx max ms 921` | the path still stalls: 194 writes took > 100 ms and the worst took 921 ms. They no longer end a session |
+| `device failing write` | every failed write logs its duration; none did, so there is no mode to classify |
+| `server tx max ms 1.9` | the server was never the bottleneck — it pushed audio in ~2 ms |
+| `nginx session p50 41527 s` | the hop held the socket for 11.5 h; `n=2` because the deliberate close created a second, short one |
+| `max 83034 s` | 23.07 h in one socket, ended by the deliberate close (`1012`), not by a failure |

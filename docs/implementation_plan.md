@@ -498,6 +498,30 @@ and do not belong in this delivery:
 | **V1 — voice interaction** | fuzzy cancel phrases, a 500 vs 800 ms endpointer A/B, TTS chunk tuning (the first chunk is cut at 12 characters), a first-audio budget | each needs a labelled soak of its own; four `cancel phrase heard` events cannot validate a matcher. |
 | **L1 — language** | per-turn language detection first, then the sticky-first-turn fix; `de`/`pt-BR` wake models later | three of the soak's user complaints end here, but nothing else depends on it. |
 
+**STATUS — 2026-12-02, DONE; PASS.** O1a is in the tree and in three captures: the server emits
+`voice session closed (code=…, session=…)` and a cumulative `voice session stats` line every 5 minutes and at
+close; the satellite emits an unconditional once-a-minute status line, an extended session-end line (`code`,
+`link`, RSSI, queue depth, send timings) and one line per failed write with its duration; nginx logs one timed
+`rt=` line per `/ws` request through a read-only mount in the soak overlay. The report segments server sessions
+by `voice session open` (the satellite reuses one `session=`), applies one loss predicate (`(none)`,
+`close frame`/`server close` outside 1000/1001/1012, `disconnected`, raw `transport_poll_write`), excludes a
+recorded forced-close window, and separates a failed write's **timeout** from a **socket error**.
+
+| Capture | Duration | Losses | Longest session |
+|---|---|---|---|
+| baseline `v0.4.0` | 93.8 h | 520 · 10.6/h | 1799 s (20 at 1798 s) |
+| F1 @ 1 s | 23.2 h | 7 · 0.3/h | 19.9 h |
+| F1 @ 2 s | 25.5 h | 2 · 0.08/h | 24.3 h |
+| **final, 2 s + failure log** | **23.1 h** | **0** | **23.1 h**, ended by the deliberate close |
+
+**§7.5 Pass is met:** `loss signature` (raw, non-excluded) = **0** *and* `losses (predicate)` = **0**, with
+194 writes over 100 ms and a worst write of 921 ms — the path still stalls, it no longer ends a session. At the
+baseline rate, 23.1 clean hours would have probability e^−245, so this is not sampling luck. The two losses
+the 2 s run still had were `socket error`s, not timeouts (their slowest write was 1345 and 1127 ms, below the
+budget), which is why the failure log — not another budget bump — was the last change, and why its capture
+records `device failing write: n/a (no failed send)`. Out of scope and untouched: the audible side of the
+stalls (F2), the LED mute leak (F3), the cancel matcher (V1) and language handling (L1).
+
 **NOTES:** this deliberately spends CPU on the host for every idle second. Measure it — if the wake gate is
 expensive, the *later* milestone is to move it to the XIAO (WakeNet10 now has released `wn10_de_halloesp` /
 `wn10_pt_olaesp` models, and microWakeWord lives under the Open Home Foundation), keeping this server-side

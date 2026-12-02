@@ -225,6 +225,14 @@ jobs:
                   tags: ${{ matrix.name }}:ci
                   cache-from: type=gha,scope=${{ matrix.cache-scope }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.cache-scope }}
+                  # The target stage is the one that pulls OS security updates
+                  # (`apk upgrade` / `apt-get upgrade`). Cached, it keeps the
+                  # package versions it saw the day it first ran — which is how
+                  # this job failed on busybox 1.37.0-r31 and openssl 3.5.9-r1
+                  # while alpine 3.24 already shipped r32 and 3.5.10. Rebuilding
+                  # only that stage keeps the npm/pip layers cached and the OS
+                  # index fresh. docker-publish.yml does the same.
+                  no-cache-filters: ${{ matrix.target }}
 
             # Fail the PR on any fixable HIGH/CRITICAL finding.
             # `ignore-unfixed: true` means known-unfixable OS CVEs in the

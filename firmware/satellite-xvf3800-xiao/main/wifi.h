@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
@@ -30,3 +31,18 @@ bool wifi_is_connected(void);
  * @return true if connected (immediately or within the timeout).
  */
 bool wifi_wait_connected(TickType_t timeout);
+
+/**
+ * Report the current AP signal strength.
+ *
+ * @return RSSI in dBm, or -127 when the station is not connected.
+ */
+int wifi_rssi(void);
+
+/**
+ * Render the signal strength for a log line.
+ *
+ * @param out Buffer for a NUL-terminated `-63` or `n/a`.
+ * @param len Capacity of `out`.
+ */
+void wifi_rssi_text(char *out, size_t len);

@@ -55,6 +55,7 @@ Binary frames only ever carry audio: **mono, little-endian signed 16-bit PCM**.
 | start | `{"session_id": "...", "device_id": "...", "output_sample_rate": 16000 \| 24000, "wake_word": "auto"}` | **Must be the first message.** Validated by `VoiceStartRequest`; a bad one is refused with `1003`. Everything but `session_id` is optional (`24000` and `"auto"` defaults) |
 | audio | binary PCM at `voice_input_sample_rate` (16 kHz) | Any frame size; the endpointer re-frames into 512-sample windows |
 | stop | `{"type": "stop"}` | Ends the session; any turn in flight is cancelled. Any other `type` is logged and ignored |
+| keepalive | `{"type": "keepalive"}` | The satellite sends one when the uplink has been quiet for 20 s. It resets the server's **application** idle timer (`voice_idle_timeout_seconds`), which WS ping/pong does not; it never starts a turn |
 
 ### Server → client
 
@@ -549,6 +550,39 @@ Read it this way:
   needs *near misses*, and nothing below 0.50 is logged. That is the next instrumentation step; until
   then the honest statement is "the gate rejects the room and accepts the phrase", not a percentage.
 
+### Transport stability after O1a + F1
+
+Three captures on the satellite, all produced by `scripts/soak_report.py` and
+kept in `~/wake-soak`. **Baseline** is the 93.8 h run on `v0.4.0-25-g9adf84f`
+with the old 100 ms send budget. **1 s** is the 23.2 h run on the O1a
+diagnostics with the first hardening set. **2 s** is the 25.5 h confirming run
+with the budget doubled — still 2 losses. **2 s + failure log** is the final
+23.1 h run.
+
+| What | baseline (93.8 h) | 1 s (23.2 h) | 2 s (25.5 h) | **final (23.1 h)** |
+|---|---|---|---|---|
+| losses | 520 · **10.6/h** | 7 · 0.3/h | 2 · 0.08/h | **0** |
+| sessions | 520 | 8 | 3 | **1** |
+| longest session | 1799 s | 19.9 h | 24.3 h | **23.1 h**, ended by the deliberate close |
+| ASGI exceptions | 521 | 0 | 0 | **0** |
+| `device tx max ms` | — | 867 ms | 1262 ms | **921 ms** (194 sends > 100 ms, 0 failed) |
+| `server tx max ms` | — | 1.8 ms | 1.1 ms | **1.9 ms** |
+
+**The pass is not luck.** The baseline rate was 10.6 losses/hour; 23.1 clean
+hours at that rate has a probability of e^−245. What changed, in order of
+effect: the O1a instrumentation made the failure legible; the 1 s → 2 s budget
+carried stalls the 1 s build could not (one session crossed 1 s at 73 minutes
+and ran 23 h more); and the per-write failure log then showed that the two
+survivors were `socket error`s, not timeouts — the reason the final run's
+`device failing write` row reads `n/a (no failed send)` rather than a number.
+
+The floor is still the Wi-Fi path: 194 writes took longer than 100 ms and the
+worst took 921 ms, in the same retransmission-shaped plateaus as before. They no
+longer end a session, because the ring absorbs the loss and the socket survives
+the stall. What remains outside this milestone is the audible side of those
+stalls (F2) and the one 52 s turn in this capture whose TTS first byte took
+31 s — a provider outlier, not a transport event.
+
 ### Reading the log
 
 | Line | What it answers |
@@ -557,7 +591,10 @@ Read it this way:
 | `voice turn ignored: no wake word (speech=…, since_arm=…)` | your own pause exceeded the permit (`since_arm` sits just above the window on the pause path), or the permit was already consumed |
 | `voice turn accepted (wake_lead=-0.42s)` | negative = one breath; positive = exactly how long you paused |
 | `voice wake detector ready (realtime=…)` | CPU headroom; below ~5× is a warning |
-| `voice session closed: <reason>` | exactly one per socket: `client gone`, `idle timeout`, or the exception class |
+| `voice session closed: <reason> (code=…, session=…)` | exactly one per socket: `client gone`, `idle timeout`, or the exception class, plus the ASGI/transport close code (`none` when the transport did not report one) |
+| `voice session stats: …` | cumulative every 5 min and once at close: audio frames/seconds in and out, turns, detections, rejections, keepalives, active-stream gaps, send timings and failures. `max_gap_s` covers gaps up to 30 s **while a turn is in flight**; `gaps_gt_1s` counts longer ones, so an idle minute cannot dominate the percentile. `tx_max_send_ms`/`tx_slow_sends` cover audio frames only. Sessions are delimited by `voice session open`, not by `session=`: the satellite reuses one id for every socket |
+| `sat: session stats link=… rssi=… queue=…` | the satellite's once-a-minute line, emitted **only while a link is up**; `link` joins it to the `session ended` line |
+| `session ended after … (how) code=… link=…` | the satellite's one-per-socket line: `code=none` is the transport's "no close frame" case, `queue=11/11` means the ring was saturated, `tx_max_ms`/`tx_slow` are the send stalls that decide the budget |
 
 ## Known limitations
 

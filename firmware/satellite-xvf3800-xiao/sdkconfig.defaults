@@ -26,3 +26,12 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # A 1 kHz FreeRTOS tick = 1 ms resolution, so pdMS_TO_TICKS(20) is
 # exactly 20 ms. At the default 100 Hz it would round to 20 or 30 ms.
 CONFIG_FREERTOS_HZ=1000
+
+# Transport hardening (O1a/F1). The default 5760-byte TCP send buffer holds
+# only ~180 ms of 32 kB/s audio; 11520 doubles the time a short Wi-Fi stall can
+# be absorbed before a write poll fails. Separate TX/RX locks stop a blocked
+# uplink from holding up inbound answer dispatch; the 2 s lock timeout is the
+# ceiling for acquiring it, not for the transport write.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y
+CONFIG_ESP_WS_CLIENT_TX_LOCK_TIMEOUT_MS=2000

@@ -74,6 +74,13 @@ FROM nginx:1.30.8-alpine AS prod
 
 # Refresh the OS packages inherited from the base image, so the shipped layer
 # carries alpine's current fixes instead of lagging behind the base's pins.
+#
+# This is a CACHED layer: it keeps the package versions it saw the day it first
+# ran. Both image workflows (ci.yml for every PR, docker-publish.yml for a
+# release) therefore pass `no-cache-filters: prod`, because otherwise the Trivy
+# gate fails on a CVE that is one `apk upgrade` away — busybox 1.37.0-r31 and
+# openssl 3.5.9-r1 shipped that way. A local build may still reuse a stale
+# layer; force it with `docker build --no-cache-filter prod`.
 RUN apk upgrade --no-cache
 
 # Replace the stock server block with ours (serves dist/ + proxies /ws,

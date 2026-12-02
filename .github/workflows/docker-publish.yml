@@ -120,6 +120,14 @@ jobs:
                   tags: ${{ steps.vars.outputs.REGISTRY_IMAGE }}:${{ steps.vars.outputs.RELEASE_VERSION }}
                   cache-from: type=gha,scope=${{ matrix.cache-scope }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.cache-scope }}
+                  # The runtime stage is the one that pulls OS security updates
+                  # (`apk upgrade` / `apt-get upgrade`). Cached, it keeps the
+                  # package versions it saw the day it first ran, so a release
+                  # fails the scan below on a CVE that is one upgrade away —
+                  # exactly what happened with busybox 1.37.0-r31 and openssl
+                  # 3.5.9-r1 in the frontend image. Rebuilding only that stage
+                  # keeps the npm/pip layers cached and the OS index fresh.
+                  no-cache-filters: ${{ matrix.target }}
 
             # ---- THE GATE: fail the release if this image has any
             # fixable HIGH/CRITICAL vulnerability. Runs BEFORE the push, so
@@ -148,6 +156,10 @@ jobs:
                   build-args: ${{ matrix.embed_key == 'true' && format('VITE_API_KEY={0}', env.VITE_API_KEY) || '' }}
                   push: true
                   tags: ${{ steps.meta.outputs.tags }}
+                  # Same reasoning as the scan candidate: the pushed artifact
+                  # must be the one whose OS packages were just refreshed, not a
+                  # stale layer from the cache the scan never saw.
+                  no-cache-filters: ${{ matrix.target }}
                   labels: ${{ steps.meta.outputs.labels }}
                   cache-from: type=gha,scope=${{ matrix.cache-scope }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.cache-scope }}

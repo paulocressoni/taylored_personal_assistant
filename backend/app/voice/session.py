@@ -28,7 +28,10 @@ same way. `speech_start` doubles as "stop playing what you have buffered".
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, AIMessageChunk
@@ -95,6 +98,83 @@ TurnOutcome = Literal["answer", "wake_only", "cancel"]
 # soak logs show 118-160 ms for a bare "Hey Jarvis". 250 ms covers that with
 # margin, while a one-breath command adds its own duration and crosses it.
 WAKE_PHRASE_TAIL_SAMPLES = settings.voice_input_sample_rate * 250 // 1000
+
+# How often a long-lived session reports its cumulative diagnostics. A healthy
+# session can outlive a whole soak window; the final line alone would leave the
+# report with no data exactly when F1 worked.
+STATS_INTERVAL_S = 300.0
+
+# The gap metrics exist to find transport stalls, not user pauses: a gap only
+# counts while a turn is in flight, and a gap longer than this is counted but
+# not allowed to set the maximum (an idle minute must not dominate a p90).
+MAX_ACTIVE_GAP_S = 30.0
+
+_LOG_ID_UNSAFE = re.compile(r"[^\w.:-]")
+
+
+def _log_id(value: str | None) -> str:
+    """Render a client-supplied id as one key=value-safe token.
+
+    Args:
+        value: The session or device id, or None.
+
+    Returns:
+        The value with every unsafe character replaced, capped at 64 chars, or
+        `none` when absent.
+    """
+    if not value:
+        return "none"
+    return _LOG_ID_UNSAFE.sub("_", value)[:64]
+
+
+class _FrameClock:
+    """One-shot arrival stamp shared by the socket reader and the session.
+
+    The reader stamps a frame the moment `receive()` returns; the session takes
+    the stamp before handling the frame. A stamp is never overwritten: the
+    fallback for callers that do not pass a clock is a handler-inclusive
+    timestamp taken at loop entry.
+    """
+
+    __slots__ = ("received_at",)
+
+    def __init__(self) -> None:
+        self.received_at: float | None = None
+
+    def take(self) -> float | None:
+        """Return the pending stamp, if any, and clear it.
+
+        Returns:
+            The arrival timestamp, or None when nothing stamped the frame.
+        """
+        stamp, self.received_at = self.received_at, None
+        return stamp
+
+
+@dataclass
+class _SessionStats:
+    """Cumulative per-socket diagnostics.
+
+    Counters are taken exactly where the data exists, so the log line and the
+    report cannot drift from the behaviour they describe.
+    """
+
+    started_at: float = field(default_factory=monotonic_now)
+    rx_audio_frames: int = 0
+    rx_audio_s: float = 0.0
+    tx_audio_frames: int = 0
+    tx_audio_s: float = 0.0
+    tx_control_frames: int = 0
+    turns: int = 0
+    detections: int = 0
+    rejected: int = 0
+    keepalives: int = 0
+    max_gap_s: float = 0.0
+    gaps_gt_1s: int = 0
+    tx_max_send_ms: float = 0.0
+    tx_slow_sends: int = 0
+    tx_audio_failed: int = 0
+    last_audio_at: float | None = None
 
 
 def _answer_token(event: dict[str, Any]) -> str | None:
@@ -212,9 +292,13 @@ class VoiceSession:
         self._graph = graph
         self._transcriber = transcriber
         self._synthesizer = synthesizer
-        self._send = send
+        self._raw_send = send
+        # Every outbound frame goes through the counter, so a failed send is
+        # measured as well as a successful one.
+        self._send: Send = self._timed_send
         self._session_id = session_id
         self._device_id = device_id
+        self._stats = _SessionStats()
         self._output_rate = output_sample_rate
         self._detector = EndpointDetector(
             vad,
@@ -253,12 +337,53 @@ class VoiceSession:
         # stages it got to.
         self.turn_timings: list[dict[str, float]] = []
 
-    async def run(self, frames: AsyncIterator[Inbound]) -> None:
+    @property
+    def session_label(self) -> str:
+        """The sanitized conversation id, for the close log line."""
+        return _log_id(self._session_id)
+
+    @property
+    def device_label(self) -> str:
+        """The sanitized device id, or `none`."""
+        return _log_id(self._device_id)
+
+    def stats_line(self) -> str:
+        """Render the cumulative diagnostics as one key=value log line.
+
+        Returns:
+            The `voice session stats: …` line, safe to append to any capture.
+        """
+        stats = self._stats
+        max_gap = f"{stats.max_gap_s:.2f}" if stats.max_gap_s > 0.0 else "n/a"
+        elapsed_s = monotonic_now() - stats.started_at
+        return (
+            f"voice session stats: device={self.device_label} "
+            f"session={self.session_label} "
+            f"rx_audio_frames={stats.rx_audio_frames} "
+            f"rx_audio_s={stats.rx_audio_s:.1f} "
+            f"tx_audio_frames={stats.tx_audio_frames} "
+            f"tx_audio_s={stats.tx_audio_s:.1f} "
+            f"tx_control_frames={stats.tx_control_frames} "
+            f"turns={stats.turns} detections={stats.detections} "
+            f"rejected={stats.rejected} keepalives={stats.keepalives} "
+            f"max_gap_s={max_gap} gaps_gt_1s={stats.gaps_gt_1s} "
+            f"tx_max_send_ms={stats.tx_max_send_ms:.1f} "
+            f"tx_slow_sends={stats.tx_slow_sends} "
+            f"tx_audio_failed={stats.tx_audio_failed} "
+            f"duration_s={elapsed_s:.1f}"
+        )
+
+    async def run(
+        self, frames: AsyncIterator[Inbound], *, clock: _FrameClock | None = None
+    ) -> None:
         """Serve one socket until the client stops or the frames run out.
 
         Args:
             frames: Inbound frames in arrival order. The iterator ending counts
                 as the client leaving.
+            clock: Arrival stamps written by the socket reader. A local clock is
+                used when the caller does not have one; its gaps then include
+                handler time, which is only a diagnostic fallback.
 
         Raises:
             Exception: whatever `send` raises, so the caller can honour the
@@ -269,33 +394,109 @@ class VoiceSession:
             self._output_rate,
             self._output_rate != PCM_SAMPLE_RATE,
         )
-
-        # Notify the client that the session is ready
-        await self._send(
-            {
-                "type": "ready",
-                "input_sample_rate": settings.voice_input_sample_rate,
-                "output_sample_rate": self._output_rate,
-                "format": "pcm_s16le",
-                "wake_word": self._wake is not None,
-            }
-        )
+        if clock is None:
+            clock = _FrameClock()
+        stats_task = asyncio.create_task(self._stats_loop())
 
         try:
+            # Notify the client that the session is ready
+            await self._send(
+                {
+                    "type": "ready",
+                    "input_sample_rate": settings.voice_input_sample_rate,
+                    "output_sample_rate": self._output_rate,
+                    "format": "pcm_s16le",
+                    "wake_word": self._wake is not None,
+                }
+            )
+
             async for frame in frames:
+                received_at = clock.take() or monotonic_now()
                 if isinstance(frame, bytes):
-                    await self._handle_audio(frame)
+                    await self._handle_audio(frame, received_at)
                 elif frame.get("type") == "stop":
                     break
+                elif frame.get("type") == "keepalive":
+                    self._stats.keepalives += 1
                 else:
                     logger.debug("ignoring voice frame %s", frame.get("type"))
         finally:
+            stats_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stats_task
             # The turn is a task we created: leaving it behind while unwinding
             # would keep pushing frames onto a socket nobody owns any more.
             await self._cancel_turn()
-            logger.info("voice session closed")
+            logger.info("%s", self.stats_line())
 
-    async def _handle_audio(self, pcm: bytes) -> None:
+    async def _stats_loop(self) -> None:
+        """Log the cumulative diagnostics while a long-lived socket stays open."""
+        while True:
+            await asyncio.sleep(STATS_INTERVAL_S)
+            logger.info("%s", self.stats_line())
+
+    async def _timed_send(self, frame: Outbound) -> None:
+        """Send one frame, counting it and how long the transport took.
+
+        Args:
+            frame: Audio bytes or a control dict.
+
+        Raises:
+            Exception: whatever the transport raises, after the attempt has been
+                recorded.
+        """
+        is_audio = isinstance(frame, bytes)
+        started = monotonic_now()
+        try:
+            await self._raw_send(frame)
+        except BaseException:
+            if is_audio:
+                self._stats.tx_audio_failed += 1
+            raise
+        finally:
+            if is_audio:
+                elapsed_ms = (monotonic_now() - started) * 1000.0
+                self._stats.tx_max_send_ms = max(self._stats.tx_max_send_ms, elapsed_ms)
+                if elapsed_ms > 100.0:
+                    self._stats.tx_slow_sends += 1
+        if isinstance(frame, bytes):
+            self._stats.tx_audio_frames += 1
+            self._stats.tx_audio_s += duration_s(frame, self._output_rate)
+        else:
+            self._stats.tx_control_frames += 1
+
+    def _note_audio_arrival(self, pcm: bytes, received_at: float) -> None:
+        """Count one inbound frame and the active-stream gap before it.
+
+        The gap is measured only while a turn is in flight: a browser pauses
+        between turns, so counting those would describe the user, not the
+        transport. `max_gap_s` ignores gaps above `MAX_ACTIVE_GAP_S`, but
+        `gaps_gt_1s` still records them.
+
+        Args:
+            pcm: Mono PCM at `voice_input_sample_rate`.
+            received_at: When the socket reader received the frame.
+        """
+        stats = self._stats
+        stats.rx_audio_frames += 1
+        stats.rx_audio_s += duration_s(pcm, settings.voice_input_sample_rate)
+        if stats.last_audio_at is not None and self._turn_in_flight():
+            gap = received_at - stats.last_audio_at
+            if gap > 1.0:
+                stats.gaps_gt_1s += 1
+            if 0.0 <= gap <= MAX_ACTIVE_GAP_S and gap > stats.max_gap_s:
+                stats.max_gap_s = gap
+        stats.last_audio_at = received_at
+
+    def _turn_in_flight(self) -> bool:
+        """Whether an answer is currently running.
+
+        Returns:
+            True while the turn task exists and has not finished.
+        """
+        return self._turn is not None and not self._turn.done()
+
+    async def _handle_audio(self, pcm: bytes, received_at: float) -> None:
         """Score wake-word audio, then feed the endpointer and act on it.
 
         The wake detector runs FIRST so a detection contained in this same chunk
@@ -305,7 +506,9 @@ class VoiceSession:
 
         Args:
             pcm: Mono PCM at `voice_input_sample_rate`, of any length.
+            received_at: When the socket reader received the frame.
         """
+        self._note_audio_arrival(pcm, received_at)
         # A detection has already announced "the user is talking" by the time the
         # endpointer reports the same moment, so the matching onset must not send
         # a second `speech_start`: the client would flush twice and the device
@@ -382,6 +585,7 @@ class VoiceSession:
             raise WakeWordUnavailable(str(exc)) from exc
 
         for detection in detections:
+            self._stats.detections += 1
             self._last_detection_at = monotonic_now()
             self._last_detection_sample = detection.sample_offset
             self._gate.arm()
@@ -439,6 +643,7 @@ class VoiceSession:
         Args:
             utterance: The segment the gate refused.
         """
+        self._stats.rejected += 1
         since = (
             "never"
             if self._gate.last_arm_at is None
@@ -551,6 +756,7 @@ class VoiceSession:
         Args:
             utterance: The completed speech segment to act on.
         """
+        self._stats.turns += 1
         marks = StageMarks(speech_end=monotonic_now())
         # The counters an operator reads: this line pairs with the rejection line
         # in `_reject`, so `detected` / `accepted` / `ignored` can be counted from

@@ -365,12 +365,31 @@ static void supervisor_task(void *arg) {
         if (now >= s_next_stats_ms) {
             s_next_stats_ms = now + STATS_MS;
             playout_log_stats();
-            if (s_uplink_overflow > 0 || s_playout_shortfalls > 0) {
-                ESP_LOGW(TAG, "uplink overflow=%u, playout shortfalls=%u",
-                         (unsigned)s_uplink_overflow, (unsigned)s_playout_shortfalls);
-                s_uplink_overflow = 0;
-                s_playout_shortfalls = 0;
+            /* Emitted for a healthy session too: a soak whose promise is "no
+             * losses" otherwise has no session-end line to read. Only while
+             * the link is up — after a drop these counters describe the ended
+             * link and would be attributed to the next session. */
+            if (s_ready && !s_down) {
+                ws_session_stats_t ws;
+                ws_session_stats(&ws);
+                char rssi[12];
+                char queue[24];
+                wifi_rssi_text(rssi, sizeof(rssi));
+                satellite_uplink_text(queue, sizeof(queue));
+                ESP_LOGI(TAG,
+                         "session stats link=%u rssi=%s queue=%s tx_audio=%u tx_text=%u "
+                         "tx_audio_failed=%u rx_audio=%u rx_text=%u tx_max_ms=%u tx_slow=%u "
+                         "overflow=%u shortfalls=%u",
+                         (unsigned)ws.link, rssi, queue, (unsigned)ws.tx_audio_frames,
+                         (unsigned)ws.tx_text_frames, (unsigned)ws.tx_audio_failed,
+                         (unsigned)ws.rx_audio_msgs, (unsigned)ws.rx_text_msgs,
+                         (unsigned)ws.tx_max_ms, (unsigned)ws.tx_slow, (unsigned)s_uplink_overflow,
+                         (unsigned)s_playout_shortfalls);
             }
+            /* The audio-fault counters keep their per-minute reset even when
+             * the session line is skipped. */
+            s_uplink_overflow = 0;
+            s_playout_shortfalls = 0;
         }
 
         /* The answer has been fully delivered and fully played. */
@@ -386,5 +405,29 @@ static void supervisor_task(void *arg) {
 void satellite_start(void) {
     if (xTaskCreatePinnedToCore(supervisor_task, "satellite", 6144, NULL, 5, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "could not start the supervisor task");
+    }
+}
+
+int satellite_uplink_depth(void) {
+    if (s_uplink == NULL || s_uplink_lock == NULL) {
+        return -1;
+    }
+    if (xSemaphoreTake(s_uplink_lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return -1;
+    }
+    const int used = (int)((s_uplink_head + UPLINK_FRAMES - s_uplink_tail) % UPLINK_FRAMES);
+    xSemaphoreGive(s_uplink_lock);
+    return used;
+}
+
+void satellite_uplink_text(char *out, size_t len) {
+    if (out == NULL || len == 0) {
+        return;
+    }
+    const int depth = satellite_uplink_depth();
+    if (depth < 0) {
+        snprintf(out, len, "n/a");
+    } else {
+        snprintf(out, len, "%d/%d", depth, UPLINK_FRAMES - 1);
     }
 }
