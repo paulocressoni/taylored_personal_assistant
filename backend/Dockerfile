@@ -24,9 +24,10 @@ WORKDIR /app
 # after 10.46-1~deb13u3 was published -- and CI fails the build on any
 # fixable HIGH/CRITICAL finding. Never ship a runtime image holding a known
 # CVE when the fix is one apt-get away.
-# Cached like any other layer, so docker-publish.yml rebuilds this stage on
-# every release (`no-cache-filters: runtime`). Locally, force it with
-# `docker build --no-cache-filter runtime` when Trivy reports a stale package.
+# Cached like any other layer, so both image workflows (ci.yml for every PR,
+# docker-publish.yml for a release) pass `no-cache-filters: runtime`. Locally,
+# force it with `docker build --no-cache-filter runtime` when Trivy reports a
+# stale package.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
     && rm -rf /var/lib/apt/lists/*
