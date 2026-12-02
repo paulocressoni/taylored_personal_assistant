@@ -769,3 +769,22 @@ def test_the_failing_write_row_is_absent_when_nothing_failed() -> None:
     rows = {label: value for label, value, _d in section.rows}
 
     assert rows["device failing write"].startswith("n/a (no failed send)")
+
+
+def test_a_measured_zero_loss_is_reported_as_zero_not_as_missing() -> None:
+    # The passing capture (1 session, closed deliberately) rendered
+    # "losses (predicate): n/a (0 matching lines)", which reads as a broken
+    # report on the one run that succeeded.
+    line = (
+        "I (1000) ws: session ended after 83034 s (close frame) code=1012 link=1 "
+        "queue=0/11 tx_audio=10 tx_text=1 tx_audio_failed=0 rx_audio=0 rx_text=1 "
+        "tx_max_ms=921 tx_slow=1 tx_fail_ms=none tx_fail_len=0"
+    )
+    satellite = [line]
+
+    section, data = _sessions_from(satellite, forced_close_at=BOOT)
+    rows = {label: value for label, value, _d in section.rows}
+
+    assert data["losses"] == 0
+    assert rows["losses (predicate)"] == "0"
+    assert rows["loss signature"] == "0 transport_poll_write"

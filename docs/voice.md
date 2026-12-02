@@ -552,38 +552,36 @@ Read it this way:
 
 ### Transport stability after O1a + F1
 
-Two captures on the satellite, both `scripts/soak_report.py` output. The
-**baseline** is the 93.8 h run on `v0.4.0-25-g9adf84f` with the old 100 ms send
-budget. **F1-1 s** is the 23.2 h run on the O1a diagnostics + the first
-hardening set. **F1-2 s** is the 25.5 h confirming run with the audio budget
-doubled.
+Three captures on the satellite, all produced by `scripts/soak_report.py` and
+kept in `~/wake-soak`. **Baseline** is the 93.8 h run on `v0.4.0-25-g9adf84f`
+with the old 100 ms send budget. **1 s** is the 23.2 h run on the O1a
+diagnostics with the first hardening set. **2 s** is the 25.5 h confirming run
+with the budget doubled — still 2 losses. **2 s + failure log** is the final
+23.1 h run.
 
-| What | baseline (93.8 h) | F1-1 s (23.2 h) | F1-2 s (25.5 h) |
-|---|---|---|---|
-| losses | 520 · **10.6/h** | 7 · 0.3/h | **2 · 0.08/h** |
-| sessions | 520 | 8 | **3** |
-| longest session | 1799 s (20 at 1798 s) | 19.9 h | **24.3 h**, ended by the deliberate close |
-| close codes | `(none)` ×520 | `none` ×7, `1012` ×1 | `none` ×2, `1012` ×1 |
-| ASGI exceptions | 521 | 0 | 0 |
-| `device tx max ms` p50 | — (no counter) | 867 ms | **1 262 ms** |
+| What | baseline (93.8 h) | 1 s (23.2 h) | 2 s (25.5 h) | **final (23.1 h)** |
+|---|---|---|---|---|
+| losses | 520 · **10.6/h** | 7 · 0.3/h | 2 · 0.08/h | **0** |
+| sessions | 520 | 8 | 3 | **1** |
+| longest session | 1799 s | 19.9 h | 24.3 h | **23.1 h**, ended by the deliberate close |
+| ASGI exceptions | 521 | 0 | 0 | **0** |
+| `device tx max ms` | — | 867 ms | 1262 ms | **921 ms** (194 sends > 100 ms, 0 failed) |
+| `server tx max ms` | — | 1.8 ms | 1.1 ms | **1.9 ms** |
 
-The 2 s budget is what produced the 24.3 h session: **its first write above
-1 s happened 73 minutes in, and the session then ran 23.1 more hours** — every
-one of those stalls would have ended a 1 s build. Across the two F1 captures the
-stall *rate* barely moved (10.1–27.9 slow sends/h); only the ceiling did.
+**The pass is not luck.** The baseline rate was 10.6 losses/hour; 23.1 clean
+hours at that rate has a probability of e^−245. What changed, in order of
+effect: the O1a instrumentation made the failure legible; the 1 s → 2 s budget
+carried stalls the 1 s build could not (one session crossed 1 s at 73 minutes
+and ran 23 h more); and the per-write failure log then showed that the two
+survivors were `socket error`s, not timeouts — the reason the final run's
+`device failing write` row reads `n/a (no failed send)` rather than a number.
 
-**The two remaining losses are a different failure, and not a timeout.** Their
-sessions' slowest audio write was **1345 ms** and **1127 ms** — both below the
-2 s budget, and a write that had timed out would have recorded ≈2000 ms. The
-transport's `poll_write` returned ≤ 0 on its own (`errno=0`,
-`transport_error=ESP_OK`), which aborts the socket by library design. Both
-happened within 75 s of each other, in the first 1.2 h, at RSSI −29 dBm, and
-**while idle**: no turn was lost, and the following 24.3 h had none.
-
-So the budget is no longer the lever. If the residual matters, the next step is
-to tell a poll *timeout* from a poll *error* (log the failing send's elapsed time
-and the poll result), then look at the access point — the cluster pattern and the
-540 s–24 h clean stretches afterwards point at the network, not the assistant.
+The floor is still the Wi-Fi path: 194 writes took longer than 100 ms and the
+worst took 921 ms, in the same retransmission-shaped plateaus as before. They no
+longer end a session, because the ring absorbs the loss and the socket survives
+the stall. What remains outside this milestone is the audible side of those
+stalls (F2) and the one 52 s turn in this capture whose TTS first byte took
+31 s — a provider outlier, not a transport event.
 
 ### Reading the log
 

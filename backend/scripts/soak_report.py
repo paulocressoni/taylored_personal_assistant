@@ -670,9 +670,11 @@ def build_sessions(
             f"{poll_write} transport_poll_write",
             f"{len(device_sessions)} sessions",
         )
+        # A measured zero is a result, not missing data: `None` would print
+        # "n/a (0 matching lines)" on the very capture that passed.
         section.add(
             "losses (predicate)",
-            len(losses) or None,
+            len(losses),
             f"{len(device_sessions)} sessions",
         )
         section.add(
